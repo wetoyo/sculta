@@ -35,7 +35,7 @@ const DRAW_OPTIONS: &str = "[--callouts] [--fit SPEC]";
 fn command_usage(cmd: &str) -> Option<String> {
     let options = match cmd {
         "eval" | "lint" => format!(
-            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {DRAW_OPTIONS} {PREVIEW_OPTIONS} [file|-]"
+            "{SCRIPT_OPTIONS} [--out|-o FILE] [--render PNG] [--draw SVG] {DRAW_OPTIONS} {PREVIEW_OPTIONS} [file|-] [-- script.py args]"
         ),
         "render" => format!(
             "{SCRIPT_OPTIONS} (--out|-o|--render) PNG [--draw SVG] {DRAW_OPTIONS} [{PREVIEW_OPTIONS} | --camera FILE] [file|-]"
@@ -92,6 +92,7 @@ fn print_help() {
          \n\
          EXAMPLES:\n\
            sculta eval --scene --out scene.glb --render preview.png scene.sculta\n\
+           sculta eval --out scene.glb --render preview.png blender_script.py   # bpy, no Blender needed\n\
            sculta convert part.3mf part.glb\n\
            sculta convert --from-unit in --to-unit mm --from-up y model.obj -o model.stl,preview.png\n\
            sculta spec --topic deform     # also: curves, uv, remesh, scene, stdlib\n\
@@ -549,7 +550,8 @@ fn main() {
     let mut dialect = Dialect::Pipe;
     let mut unit: Option<Unit> = None;
     let mut export_settings = sculta_core::ExportSettings::default();
-    let mut strict = true;
+    // Pipe scripts are strict unless told otherwise; Blender scripts are the other way round.
+    let mut strict_flag: Option<bool> = None;
     let mut allow_fs_import = true;
     let mut fs_import_root: Option<PathBuf> = None;
     let mut critique = is_lint_cmd;
@@ -571,12 +573,17 @@ fn main() {
     let mut preset_option = false;
     let mut in_file: Option<String> = None;
     let mut options_ended = false;
+    let mut script_args: Vec<String> = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "--" if !options_ended => {
                 options_ended = true;
+                i += 1;
+            }
+            arg if options_ended && in_file.as_deref().is_some_and(is_python_file) => {
+                script_args.push(arg.to_string());
                 i += 1;
             }
             arg if options_ended => {
@@ -712,11 +719,11 @@ fn main() {
                 i += 1;
             }
             "--strict" => {
-                strict = true;
+                strict_flag = Some(true);
                 i += 1;
             }
             "--no-strict" => {
-                strict = false;
+                strict_flag = Some(false);
                 i += 1;
             }
             "--no-fs" => {
@@ -857,6 +864,8 @@ fn main() {
         },
     };
 
+    let blender = in_file.as_deref().is_some_and(is_python_file) || sculta_bpy::is_blender_python(&src);
+    let strict = strict_flag.unwrap_or(!blender);
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
     scene.allow_fs_import = allow_fs_import;
@@ -872,7 +881,19 @@ fn main() {
         scene.unit = u;
     }
 
-    match eval_script_typed(&mut scene, dialect, &src) {
+    let result = if blender {
+        // Blender scripts build whole scenes, so every object is exported.
+        export_scene = true;
+        let options = sculta_bpy::ScriptOptions {
+            file: in_file.as_deref().filter(|p| *p != "-").map(Path::new),
+            args: &script_args,
+            persist: false,
+        };
+        sculta_bpy::eval_blender_python(&mut scene, &src, options)
+    } else {
+        eval_script_typed(&mut scene, dialect, &src)
+    };
+    match result {
         Ok(mut obs) => {
             let wrote_any = !out_paths.is_empty() || render_path.is_some() || draw_path.is_some();
             if !export_scene && wrote_any {
@@ -1057,6 +1078,12 @@ fn main() {
             process::exit(1);
         }
     }
+}
+
+fn is_python_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("py"))
 }
 
 /// Exit with a usage error unless `path` ends in `.{ext}` (any case): the render path always

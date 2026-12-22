@@ -95,7 +95,7 @@ fn tools_schema() -> Value {
     json!([
         {
             "name": "eval",
-            "description": format!("Run Sculta-Pipe (strict=true auto-rolls back; auto-lints; out[] exports; inline=false skips PNG embed).\n{SPEC_PIPE}"),
+            "description": format!("Run Sculta-Pipe, or Blender Python (`import bpy`; no Blender needed) (strict=true auto-rolls back; auto-lints; out[] exports; inline=false skips PNG embed).\n{SPEC_PIPE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -551,9 +551,19 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                 .ok_or_else(|| "ERR: missing 'code' string".to_string())?;
             let out_paths = collect_eval_out_paths(args)?;
             check_out_paths(&out_paths)?;
-            let options = export_options(args, &out_paths)?;
-            scene.strict_manifold = opt_bool(args, "strict")?.unwrap_or(true);
-            let obs = eval_script(scene, Dialect::Pipe, code).map_err(|e| format!("ERR: {e}"))?;
+            let mut options = export_options(args, &out_paths)?;
+            let blender = sculta_bpy::is_blender_python(code);
+            // Blender scripts build whole scenes, so every object is exported unless told otherwise.
+            options.is_scene |= blender && options.part.is_none() && args.get("scene").is_none();
+            // Open meshes (planes, curves) are normal in Blender scripts.
+            scene.strict_manifold = opt_bool(args, "strict")?.unwrap_or(!blender);
+            let obs = if blender {
+                let options = sculta_bpy::ScriptOptions { persist: true, ..Default::default() };
+                sculta_bpy::eval_blender_python(scene, code, options).map_err(|e| e.to_string())
+            } else {
+                eval_script(scene, Dialect::Pipe, code)
+            }
+            .map_err(|e| format!("ERR: {e}"))?;
             let mut lines = vec![obs.text];
             if let Some(crit) = scene.lint(sculta_core::LintOptions::default()).critique_text() {
                 lines.push(crit);

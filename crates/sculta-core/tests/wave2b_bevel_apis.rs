@@ -465,3 +465,16 @@ fn issue_834_vertex_bevel_single_island_and_profiles() {
         }
     }
 }
+
+#[test]
+fn single_edge_bevel_rounds_its_flat_ends() {
+    // A quarter-round (shape 0.5) of one box edge removes r^2 * (1 - pi/4) of the cross-section.
+    let m = make_box(2.0, 2.0, 2.0, 0);
+    let (b, _) =
+        bevel_edge_pairs_profiled(&m, &[(1, 5)], 0.5, BevelMeasure::Offset, 32, 0.5, None, 1)
+            .expect("rounded edge");
+    let inv = MeshInvariants::compute(&b);
+    assert!(inv.is_valid_solid());
+    let want = 8.0 - 2.0 * 0.25 * (1.0 - std::f64::consts::FRAC_PI_4);
+    assert!((inv.volume - want).abs() < 1e-3, "{} vs {want}", inv.volume);
+}

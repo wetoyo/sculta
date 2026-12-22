@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/sculta-core",
     "crates/sculta-lang",
+    "crates/sculta-bpy",
     "crates/sculta-cli",
     "crates/sculta-mcp",
     "crates/sculta-server",
@@ -13,6 +14,7 @@ members = [
 default-members = [
     "crates/sculta-core",
     "crates/sculta-lang",
+    "crates/sculta-bpy",
     "crates/sculta-cli",
     "crates/sculta-mcp",
 ]

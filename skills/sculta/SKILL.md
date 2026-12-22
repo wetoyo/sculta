@@ -15,6 +15,8 @@ Pure-Rust headless 3D modeling engine (~1.7 MB native / ~0.8 MB WASM). Evaluates
   sculta eval --strict --critique --scene --out scene.glb --render preview.png --draw blueprint.svg < script.sculta
   ```
 
+- **Blender Python:** `import bpy` scripts run as they are, in `sculta eval script.py` or MCP `eval` (native build, Python 3.8+, no Blender).
+
 ## 2. Token-Efficient Workflow
 
 1. **Batch into 1–2 `eval` calls.** Use persistent scalars, `def f(a=1) = expr` macros, `[expr for i in range(n)]` comprehensions, and fused `eval(out=["preview.png", "scene.glb"], scene=true)`. Prefix local helpers with `_` (`_cut = ...`); remove stale parts with `del("name")`.

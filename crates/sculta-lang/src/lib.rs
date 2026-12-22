@@ -119,6 +119,13 @@ pub fn eval_script_with_unit_typed(
 ) -> Result<Observation, LangError> {
     // Ignore a single UTF-8 BOM at the start of either dialect.
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
+    if is_blender_python(src) {
+        return Err(LangError::Message(
+            "this is Blender Python: run it with the native `sculta` or `sculta-mcp` binary, which \
+             needs Python 3.8+ (not available in WASM or sculta-server)"
+                .into(),
+        ));
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let t0 = Instant::now();
     let prev = scene.invariants_map();
@@ -157,6 +164,27 @@ pub fn eval_script_with_unit_typed(
     scene.take_notes();
     scene.take_warnings();
     Ok(obs)
+}
+
+/// True when `src` is a Blender Python script rather than a Sculta dialect: it imports `bpy`, `bmesh` or
+/// `mathutils`, or starts a statement with `bpy.`. Neither form is valid in Sculta-Pipe or Sculta-DSL.
+pub fn is_blender_python(src: &str) -> bool {
+    let is_module = |s: &str| {
+        let root = s.trim().split(['.', ' ', '\t']).next().unwrap_or("");
+        matches!(root, "bpy" | "bmesh" | "mathutils")
+    };
+    src.lines().any(|line| {
+        let code = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = code.strip_prefix("import ") {
+            rest.split([',', ';']).any(is_module)
+        } else if let Some(rest) = code.strip_prefix("from ") {
+            is_module(rest)
+        } else {
+            ["bpy.ops.", "bpy.data.", "bpy.context."]
+                .iter()
+                .any(|p| code.starts_with(p) || code.contains(&format!("= {p}")))
+        }
+    })
 }
 
 /// Returns true when an `eval_script` error string originated from a strict manifold/invariant
@@ -325,6 +353,32 @@ Notes: centered unless `@ x y z` or `z0 z`. `cyl` 6 segs vertices at k*60deg. Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blender_python_is_recognised_and_pipe_is_not() {
+        for src in [
+            "import bpy",
+            "import math, bpy",
+            "import math\nfrom mathutils import Vector",
+            "import bmesh  # mesh editing",
+            "    import bpy",
+            "bpy.ops.mesh.primitive_cube_add()",
+            "ob = bpy.context.object",
+        ] {
+            assert!(is_blender_python(src), "{src}");
+        }
+        for src in [
+            "p = box(1, 1, 1)",
+            "# import bpy\np = box(1, 1, 1)",
+            "bpy = box(1, 1, 1)",
+            "new p box 1 1 1",
+            "import(\"part.glb\")",
+        ] {
+            assert!(!is_blender_python(src), "{src}");
+        }
+        let err = eval_script(&mut Scene::new(), Dialect::Pipe, "import bpy").unwrap_err();
+        assert!(err.contains("Blender Python"), "{err}");
+    }
 
     #[test]
     fn test_unknown_kwargs_and_clamp_warnings() {

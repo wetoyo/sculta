@@ -82,6 +82,23 @@ Sculta is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**,
 - **Export an assembly:** [Keep two named parts in one GLB with the CLI or MCP](AGENTS.md#export-two-named-parts-in-one-glb).
 - **Constrained-decoding grammar:** [`grammar/sculta_pipe.gbnf`](grammar/sculta_pipe.gbnf) (`sculta spec --gbnf`)
 
+### Blender Python
+
+Agents can write ordinary `bpy`, `bmesh` and `mathutils` code. It runs on Sculta, without Blender:
+
+```bash
+sculta eval --out chair.glb --render chair.png chair.py
+```
+
+MCP `eval` takes the same code. Needs Python 3.8+ and a build of this repository:
+
+```bash
+git clone https://github.com/wetoyo/sculta && cd sculta
+cargo build --release
+```
+
+[What works and what does not](docs/reference/blender-python.md)
+
 ### Cross-engine goal planner
 
 Use a single Sculta producer for a CAD export, or pass its mesh directly to a conditioner or renderer. The standalone [Goal Planner (`wrong-nebula/planner`)](https://github.com/wrong-nebula/planner) works backward from requested outputs across all six engines with parallel waves, persistent MCP worker pools, and early-cutoff SHA-256 caching. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/sculta/blob/main/examples/goal-planner/README.md)

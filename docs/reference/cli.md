@@ -24,6 +24,8 @@ Run `sculta help <subcommand>` or `sculta <subcommand> --help` (also `-h`) for f
 Use `--` before filenames that start with a dash. For example, `sculta eval -- --help` reads a file named `--help`.
 Run `sculta spec` for the language reference.
 
+Files ending in `.py`, and any script that imports `bpy`, run as [Blender Python](blender-python.md). `sculta eval scene.py -- --count 3` passes `--count 3` to the script.
+
 ## `eval` options
 
 | Flag | Default | Native `sculta` | WASM `sculta` | Behavior |

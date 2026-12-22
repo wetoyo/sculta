@@ -1372,6 +1372,8 @@ pub fn bevel_edge_pairs_profiled(
     let mut corner_nrm: Vec<Vec3> = Vec::new();
     let mut face_corner_map: HashMap<(usize, usize), SmallVec<[usize; 2]>> = HashMap::new();
     let mut linear_rails: HashSet<(usize, usize)> = HashSet::new();
+    // Rails that end a single bevel inside one flat cap face, rounded about the original corner.
+    let mut cap_rails: HashSet<(usize, usize)> = HashSet::new();
     let mut junctions: Vec<JunctionSpec> = Vec::new();
     let mut cap_corner_polys: Vec<(SmallVec<[usize; 4]>, u16)> = Vec::new();
 
@@ -1450,7 +1452,7 @@ pub fn bevel_edge_pairs_profiled(
             face_corner_map.insert((rec_right.0, vi), smallvec![vr]);
             if d == 3 {
                 let f_cap = fan[(s + 2) % 3].0;
-                linear_rails.insert(edge_key(vr, vl));
+                cap_rails.insert(edge_key(vr, vl));
                 face_corner_map.insert((f_cap, vi), smallvec![vr, vl]);
             } else {
                 let vm = add_corner(p, Vec3::ZERO, Vec3::ZERO);
@@ -1720,6 +1722,8 @@ pub fn bevel_edge_pairs_profiled(
                 // Compute the tangent corner intersection point `corner_pt` for the superellipse frame.
                 let corner_pt = if is_linear {
                     (p_lo + p_hi) * 0.5
+                } else if cap_rails.contains(&key) {
+                    orig_mid
                 } else {
                     compute_rail_corner(p_lo, corner_nrm[lo], p_hi, corner_nrm[hi], orig_mid)
                 };

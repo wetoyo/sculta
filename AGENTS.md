@@ -69,6 +69,16 @@ diff: +flange (vol=2.576)
 query: section(part, z=0.000): loops=6 area=6.4393 perim=21.4096 xy=[-2.000,-1.000]..[2.000,1.000] size=[4.000,2.000]
 ```
 
+### Blender Python
+
+`sculta eval` and MCP `eval` also run Blender Python (`import bpy`) on Sculta. The native build and Python 3.8+ are needed, Blender is not. Every visible mesh object becomes a part and is exported.
+
+```bash
+sculta eval --out part.glb --render preview.png script.py
+```
+
+Unsupported geometry features stop with an error naming the feature. See [`docs/reference/blender-python.md`](docs/reference/blender-python.md).
+
 ### Export two named parts in one GLB
 
 The pin sits on the base. Use `--scene` to export both parts together.

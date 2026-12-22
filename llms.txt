@@ -36,6 +36,9 @@ cargo build --release
 # Evaluate a Sculta-Pipe script, verify watertightness, export .glb/.step/.3mf/.stl/.obj/.blend, render 4-view .png, draw .svg blueprint (add --scene for multi-part assemblies)
 ./target/release/sculta eval --strict --out part.glb --render preview.png --draw blueprint.svg script.sculta
 
+# Run Blender Python (bpy, bmesh, mathutils) on Sculta, no Blender needed (Python 3.8+)
+./target/release/sculta eval --out part.glb --render preview.png script.py
+
 # Convert 3D/2D files or .sculta scripts across 20 formats (units, axes, --extrude, --section, --voxel-res, --ascii)
 ./target/release/sculta convert in.fbx -o out.glb,out.usdz,out.step,preview.png
 ./target/release/sculta-cad convert part.step -o part.glb,part.3mf,cut.dxf --section 0
