@@ -63,3 +63,43 @@ fn py_files_take_arguments_and_export_every_object() {
     assert!(!out.status.success());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn only_failed_runs_say_err() {
+    let dir = std::env::temp_dir().join(format!("sculta-cli-bpy-err-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = |name: &str, code: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("import bpy\n{code}")).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let overlap = script(
+        "overlap.py",
+        "bpy.ops.mesh.primitive_cube_add()\nbpy.ops.mesh.primitive_cube_add(location=(1, 0.5, 0.3))\n\
+         bpy.ops.object.select_all(action='SELECT')\nbpy.ops.object.join()\n",
+    );
+    let text = |out: &Output| {
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        format!("{stdout}{stderr}")
+    };
+
+    let out = sculta(&["eval", &overlap]);
+    let said = text(&out);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.starts_with("OK [") && !said.contains("ERR"), "{said}");
+    assert!(said.contains("WARN: part 'Cube.001' has overlapping"), "{said}");
+
+    let out = sculta(&["eval", "--json", &overlap]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["warnings"].as_array().unwrap().len(), 1);
+
+    let broken = script("broken.py", "bpy.ops.mesh.primitive_monkey_add()\n");
+    for args in [&["eval", "--strict", overlap.as_str()][..], &["eval", broken.as_str()]] {
+        let out = sculta(args);
+        let said = text(&out);
+        assert!(!out.status.success(), "{args:?}: {said}");
+        assert!(said.contains("ERR"), "{args:?}: {said}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

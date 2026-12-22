@@ -1384,6 +1384,29 @@ section(flange, 0.0)
   assert.equal(existsSync(join(tmp, "rel-escape.glb")), false);
   assert.ok(existsSync(join(outsideDir, "rel.jsonl")), "the journal must stay in the launch folder");
   assert.equal(existsSync(join(rootDir, "rel.jsonl")), false);
+  // Blender Python needs the native build: every npm entry point says so instead of a syntax error.
+  const bpyScript = join(tmp, "blender.py");
+  writeFileSync(bpyScript, "# a comment\nimport math, bpy\nbpy.ops.mesh.primitive_cube_add()\n");
+  const plainPy = join(tmp, "plain.py");
+  writeFileSync(plainPy, "x = 1\n");
+  for (const args of [[bpyScript], [bpyScript, "--", "a", "b"], [plainPy]]) {
+    const run = spawnSync(process.execPath, [join(ROOT, "bin", "sculta.mjs"), "eval", "--out", join(tmp, "bpy.glb"), ...args], { encoding: "utf-8" });
+    assert.equal(run.status, 1, run.stderr);
+    assert.match(run.stderr, /^ERR: this is Blender Python: run it with the native `sculta`/);
+  }
+  assert.equal(existsSync(join(tmp, "bpy.glb")), false);
+  for (const code of ["from mathutils import Vector", "import bmesh as bm", "ob = bpy.context.object"]) {
+    await assert.rejects(evalPipe(code), /this is Blender Python/);
+  }
+  const bpyLabel = await evalPipe('# import bpy\nbpy_box = box(1, 1, 1)');
+  assert.equal(bpyLabel.ok, true, "names that merely start with bpy are ordinary Sculta-Pipe");
+  const bpyMcp = spawnSync(process.execPath, [join(ROOT, "bin", "sculta-mcp.mjs")], {
+    input: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "eval", arguments: { code: "import bpy" } } }) + "\n",
+    encoding: "utf-8",
+  });
+  const bpyReply = JSON.parse(bpyMcp.stdout.trim().split("\n")[0]).result;
+  assert.equal(bpyReply.isError, true);
+  assert.match(bpyReply.content[0].text, /this is Blender Python/);
   // #849: output failure after eval must still surface eval warnings (e.g. public mesh list -> empty scene).
   const warnErrOut = join(tmp, "warn-err.obj");
   const warnErrScript = "post = [cyl(0.2, 2, at=(x,0,0)) for x in range(3)]\n";

@@ -505,7 +505,8 @@ def object_join():
     if not len(mats):
         mats.append(None)
     others = [o for o in selected() if o is not a and o.type == "MESH"]
-    for o in others:
+
+    def moved(o):
         h = o._data._geo().transform(inv @ o.matrix_world)
         src, slot = list(o._data.materials) or [None], {}
         for i, m in enumerate(src):
@@ -515,7 +516,8 @@ def object_join():
                 at = len(mats) - 1
             slot[i] = at
         h.m = [slot.get(i, slot[len(src) - 1]) for i in h.m]
-        g.append(h)
+        return h
+    g.extend(map(moved, others))
     a._data._set_geo(g)
     if all(m is None for m in mats):
         del mats[:]
@@ -1628,7 +1630,7 @@ def open_mainfile(filepath="", **k):
 def _reset(use_empty=False, **k):
     bpy.data.__init__()
     bpy.context.__init__()
-    bpy.data.scenes._items.append(bpy.context.scene)
+    bpy.data.scenes._add(bpy.context.scene)
     bpy._startup.clear()
     if not use_empty:
         bpy._startup.update({"Cube": "MESH", "Light": "LIGHT", "Camera": "CAMERA"})

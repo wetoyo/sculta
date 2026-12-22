@@ -118,10 +118,13 @@ def array(g, m, obj):
         count = int((length + 1e-6) / d) + 1 if d > 1e-9 else 1
     if len(g.f) * count > 200_000:
         raise RuntimeError("Array '%s' would make %d faces, over the 200000 limit" % (m.name, len(g.f) * count))
-    out, cur, n = g.copy(), Matrix.Identity(4), len(g.v)
-    for _ in range(1, max(1, count)):
-        cur = t @ cur
-        out.append(g.copy().transform(cur))
+    out, n = g.copy(), len(g.v)
+
+    def copies(cur=Matrix.Identity(4)):
+        for _ in range(1, max(1, count)):
+            cur = t @ cur
+            yield g.copy().transform(cur)
+    out.extend(copies())
     if m.use_merge_vertices and count > 1:
         rep = list(range(len(out.v)))
         for c in range(1, count):

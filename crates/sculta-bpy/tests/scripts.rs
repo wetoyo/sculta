@@ -343,3 +343,128 @@ print(bpy.ops.mesh.slab(), bpy.ops.mesh.slab(size=1))
         (volume(&sc, "Cube") - 8.0).abs() < 1e-6 && (volume(&sc, "Cube.001") - 1.0).abs() < 1e-6
     );
 }
+
+const OVERLAPPING: &str = r#"
+bpy.ops.mesh.primitive_cube_add(size=2)
+bpy.ops.mesh.primitive_cube_add(size=2, location=(1, 0.5, 0.3))
+bpy.ops.object.select_all(action='SELECT')
+bpy.ops.object.join()
+"#;
+
+#[test]
+fn overlapping_and_open_meshes_are_warnings_not_errors() {
+    let mut sc = Scene::new();
+    let text = run(&mut sc, OVERLAPPING);
+    assert!(text.starts_with("OK ["), "{text}");
+    assert!(text.contains("overlapping/self-intersecting shells"), "{text}");
+    assert!(!text.contains("ERR"), "{text}");
+    // Looking at the scene afterwards agrees with the run.
+    let seen = sculta_bpy::observe(&sc);
+    assert!(seen.ok && seen.text.starts_with("OK [") && seen.text.contains("WARN:"), "{}", seen.text);
+
+    let text = run(&mut Scene::new(), "bpy.ops.mesh.primitive_plane_add()");
+    assert!(text.starts_with("OK [") && text.contains("WARN:"), "{text}");
+
+    let mut strict = Scene::new();
+    strict.strict_manifold = true;
+    let src = format!("import bpy\n{OVERLAPPING}");
+    assert!(!eval_blender_python(&mut strict, &src, KEEP).is_ok_and(|o| o.ok));
+}
+
+/// Counts executed lines instead of time, so a busy machine cannot fail it: twice the objects may cost
+/// about twice the work, never four times.
+#[test]
+fn work_grows_with_the_number_of_objects_not_its_square() {
+    let text = run(
+        &mut Scene::new(),
+        r#"
+import sys
+
+def build(n):
+    for i in range(n):
+        me = bpy.data.meshes.new("p")
+        me.from_pydata([(x + 9 * i, y, 0) for y in range(5) for x in range(5)], [],
+                       [(5*y + x, 5*y + x + 1, 5*y + x + 6, 5*y + x + 5) for y in range(4) for x in range(4)])
+        bpy.context.scene.collection.objects.link(bpy.data.objects.new("p", me))
+    bpy.ops.object.select_all(action='SELECT')
+    bpy.context.view_layer.objects.active = bpy.context.selected_objects[0]
+    bpy.ops.object.duplicate()
+    bpy.context.view_layer.objects.active = bpy.context.selected_objects[0]
+    bpy.ops.object.join()
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4)
+    bpy.context.object.modifiers.new("A", 'ARRAY').count = n
+    bpy.ops.object.modifier_apply(modifier="A")
+
+def lines(n):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    count = 0
+    def trace(frame, event, arg):
+        nonlocal count
+        count += event == "line"
+        return trace
+    sys.settrace(trace)
+    try:
+        build(n)
+    finally:
+        sys.settrace(None)
+    return count
+
+a, b = lines(30), lines(60)
+print("growth %.2f" % (b / a))
+"#,
+    );
+    let growth: f64 = text
+        .split("growth ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(growth < 2.6, "twice the objects took {growth}x the work");
+}
+
+#[test]
+fn names_take_the_lowest_free_number() {
+    let text = run(
+        &mut Scene::new(),
+        r#"
+new = lambda n: bpy.data.objects.new(n, None)
+a, b, c = new("p"), new("p"), new("p")
+bpy.data.objects.remove(b)
+d, e = new("p"), new("p.001")
+c.name = "q"
+f, g = new("p"), a.copy()
+c.name = "q"
+a.name = "p"
+print(",".join(o.name for o in (a, c, d, e, f, g)))
+"#,
+    );
+    assert!(text.contains("p,q,p.001,p.003,p.002,p.004"), "{text}");
+}
+
+#[test]
+fn selection_survives_a_round_trip_through_bmesh() {
+    let text = run(
+        &mut Scene::new(),
+        r#"
+import bmesh
+bpy.ops.mesh.primitive_cube_add()
+me = bpy.context.object.data
+bm = bmesh.new()
+bm.from_mesh(me)
+print("all", sum(v.select for v in bm.verts), sum(e.select for e in bm.edges), sum(f.select for f in bm.faces))
+for s in (bm.faces, bm.edges, bm.verts):
+    for x in s:
+        x.select = False
+bm.faces.ensure_lookup_table()
+bm.faces[2].select = True
+bm.to_mesh(me)
+again = bmesh.new()
+again.from_mesh(me)
+print("one", [f.index for f in again.faces if f.select], sum(e.select for e in again.edges), sum(v.select for v in again.verts))
+print("mesh", me.count_selected_items())
+"#,
+    );
+    for want in ["all 8 12 6", "one [2] 4 4", "mesh (4, 4, 1)"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}

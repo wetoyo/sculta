@@ -6,6 +6,7 @@
 import { readFileSync } from "node:fs";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { extname } from "node:path";
+import { rejectBlenderPython } from "../lib/edge.mjs";
 import { loadSculta } from "../lib/index.mjs";
 import { writeBlendFromGlbBytes } from "./blend-bridge.mjs";
 
@@ -316,6 +317,7 @@ async function main() {
       continue;
     }
     if (optionsEnded) {
+      if (/\.py$/i.test(inFile ?? "")) break; // arguments for the script, which is refused below
       if (inFile !== null) usageErr(`unexpected extra input file '${a}' (only one script file is accepted)`);
       inFile = a;
       continue;
@@ -398,6 +400,7 @@ async function main() {
   let obs;
   try {
     const src = !inFile || inFile === "-" ? await readStdin() : await readFile(inFile, "utf-8");
+    rejectBlenderPython(src, inFile ?? "");
     session = engine.createSession();
     if (unit !== null) {
       try {

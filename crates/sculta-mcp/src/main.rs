@@ -592,7 +592,7 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                 }
                 Ok(ToolOk::text(text))
             } else {
-                let mut text = scene.observe(0.0, None).text;
+                let mut text = sculta_bpy::observe(scene).text;
                 if !text.contains("\nsync: ") {
                     if let Some(sync) = scene.sync_status(false) {
                         text.push('\n');
@@ -621,12 +621,12 @@ fn handle_tool_call_result(scene: &mut Scene, name: &str, args: &Value) -> Resul
                         None => scene.rollback_latest(),
                     };
                     rolled
-                        .map(|tag| format!("OK rolled back to '{tag}'\n{}", scene.observe(0.0, None).text))
+                        .map(|tag| format!("OK rolled back to '{tag}'\n{}", sculta_bpy::observe(scene).text))
                         .map_err(|e| format!("ERR: {e}"))?
                 }
                 "undo" => scene
                     .undo()
-                    .map(|_| format!("OK undo\n{}", scene.observe(0.0, None).text))
+                    .map(|_| format!("OK undo\n{}", sculta_bpy::observe(scene).text))
                     .map_err(|e| format!("ERR: {e}"))?,
                 "reset" => {
                     // A fresh scene keeps the --root limit on load()/import().

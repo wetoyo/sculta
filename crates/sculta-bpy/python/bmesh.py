@@ -115,14 +115,22 @@ class Geo:
 
     def order(self):
         """Every edge once, as Blender would list it."""
-        have, out = self.edges(), {}
+        have, out = {}, {}
+        for f in self.f:
+            a = f[-1]
+            for b in f:
+                have[(a, b) if a < b else (b, a)] = None
+                a = b
         have.update(dict.fromkeys(self.loose))
-        for a, b in self.o or ():
+        if not self.o:
+            return list(have)
+        for a, b in self.o:
             k = (a, b) if a < b else (b, a)
-            if k in have:
-                out.setdefault(k, (a, b))
-        for k in have:
-            out.setdefault(k, k)
+            if k in have and k not in out:
+                out[k] = (a, b)
+        if len(out) < len(have):
+            for k in have:
+                out.setdefault(k, k)
         return list(out.values())
 
     def directed(self):
@@ -161,17 +169,31 @@ class Geo:
         if self.uv:
             self.uv = [u[::-1] for u in self.uv]
 
-    def append(self, o, mat_offset=0):
-        n = len(self.v)
-        if self.o or o.o:
-            self.o = self.order() + [(a + n, b + n) for a, b in o.order()]
-        self.v += [list(p) for p in o.v]
-        self.f += [[i + n for i in f] for f in o.f]
-        self.m += [i + mat_offset for i in o.m]
-        self.s += o.s
-        self.e.update({(a + n, b + n): dict(x) for (a, b), x in o.e.items()})
-        self.loose += [(a + n, b + n) for a, b in o.loose]
-        self.uv = self.uv + o.uv if self.uv and o.uv else None
+    def append(self, o):
+        self.extend((o,))
+
+    def extend(self, others):
+        """Append many meshes. Work is proportional to what is added, not to the size of the result."""
+        listed = False  # self.o already names every edge, so it only needs the new ones
+        self.uv = list(self.uv) if self.uv else None  # copies share the list
+        for o in others:
+            n = len(self.v)
+            if self.o or o.o:
+                if not listed:
+                    self.o, listed = self.order(), True
+                self.o += [(a + n, b + n) for a, b in o.order()]
+            else:
+                listed = False
+            if self.uv and o.uv:
+                self.uv += o.uv
+            else:
+                self.uv = None
+            self.v += [list(p) for p in o.v]
+            self.f += [[i + n for i in f] for f in o.f]
+            self.m += o.m
+            self.s += o.s
+            self.e.update({(a + n, b + n): dict(x) for (a, b), x in o.e.items()})
+            self.loose += [(a + n, b + n) for a, b in o.loose]
 
     def remap(self, rep, keep_unused=False):
         """Merge vertices by representative, dropping collapsed and duplicate faces."""
@@ -247,7 +269,7 @@ def consistent_winding(g):
     for fi, f in enumerate(g.f):
         for i, b in enumerate(f):
             a = f[i - 1]
-            edges.setdefault((min(a, b), max(a, b)), []).append((fi, a < b))
+            edges.setdefault((a, b) if a < b else (b, a), []).append((fi, a < b))
     flip, seen = {}, set()
     for start in range(len(g.f)):
         if start in seen:
@@ -259,7 +281,7 @@ def consistent_winding(g):
             f = g.f[fi]
             for i, b in enumerate(f):
                 a = f[i - 1]
-                users = edges[(min(a, b), max(a, b))]
+                users = edges[(a, b) if a < b else (b, a)]
                 if len(users) != 2:
                     continue
                 o, fwd = users[0] if users[1][0] == fi else users[1]
@@ -271,7 +293,7 @@ def consistent_winding(g):
         pts = [g.v[i] for fi in comp for i in g.f[fi]]
         c = [sum(p[k] for p in pts) / len(pts) for k in range(3)]
         cs = set(comp)
-        closed = all(len(edges[(min(a, b), max(a, b))]) == 2 for fi in comp
+        closed = all(len(edges[(a, b) if a < b else (b, a)]) == 2 for fi in comp
                      for a, b in zip(g.f[fi], g.f[fi][1:] + g.f[fi][:1]))
         score, far = 0.0, -1.0
         for fi in cs:
@@ -673,10 +695,11 @@ class BMVertSeq(_ElemSeq):
 
 class BMEdgeSeq(_ElemSeq):
     def _ensure(self, a, b):
-        e = _find_edge(a, b)
-        if e is None:
-            e = self._add(BMEdge(self._bm, a, b))
-            a._edges[e] = b._edges[e] = None
+        return _find_edge(a, b) or self._link(a, b)
+
+    def _link(self, a, b):
+        e = self._add(BMEdge(self._bm, a, b))
+        a._edges[e] = b._edges[e] = None
         return e
 
     def new(self, verts, example=None):
@@ -788,19 +811,31 @@ class BMesh:
     def _load(self, g):
         """Append a Geo; returns its new (verts, faces)."""
         vs = [self.verts.new(p) for p in g.v]
-        fs = []
+        fs, edges = [], {}
+
+        def edge(a, b):
+            """Edge between two of the new vertices, looked up by index instead of searched for."""
+            k = (a, b) if a < b else (b, a)
+            e = edges.get(k)
+            if e is None:
+                e = edges[k] = self.edges._ensure(vs[a], vs[b]) if a == b else self.edges._link(vs[a], vs[b])
+            return e
         for a, b in g.order() if g.o else ():
-            self.edges._ensure(vs[a], vs[b])
+            edge(a, b)
         uv_layer = self.loops.layers.uv.verify() if g.uv else None
         for i, f in enumerate(g.f):
-            nf = self.faces._make([vs[k] for k in f])
+            nf = self.faces._add(BMFace(self, [vs[k] for k in f]))
+            a = f[-1]
+            for b in f:
+                edge(a, b)._faces[nf] = None
+                a = b
             nf.material_index, nf.smooth = g.m[i], bool(g.s[i])
             if uv_layer:
                 for lp, uv in zip(nf.loops, g.uv[i]):
                     lp[uv_layer].uv = uv
             fs.append(nf)
         for a, b in g.loose:
-            self.edges._ensure(vs[a], vs[b])
+            edge(a, b)
         crease = self.edges.layers.float
         for (a, b), x in g.e.items():
             e = _find_edge(vs[a], vs[b])
@@ -848,14 +883,19 @@ class BMesh:
         return self._load(g)
 
     def from_mesh(self, mesh, face_normals=True, vertex_normals=True, use_shape_key=False, shape_key_index=0):
+        empty = not self.verts
         vs, fs = self._load(mesh._geo())
-        for v, mv in zip(vs, mesh.vertices):
-            v._s = mv.select
-        for f, mf in zip(fs, mesh.polygons):
-            f._s = mf.select
-        for me in mesh.edges:
-            if me.select:
-                _find_edge(vs[me.vertices[0]], vs[me.vertices[1]])._s = True
+        for new, picked in zip((vs, fs), (mesh._selected("_v"), mesh._selected("_p"))):
+            for x, s in zip(new, picked or [True] * len(new)):
+                x._s = s
+        picked = mesh._selected("_e")
+        if picked is None and empty:
+            for e in self.edges:
+                e._s = True
+        elif picked is None or any(picked):
+            for me in mesh.edges:
+                if me.select:
+                    _find_edge(vs[me.vertices[0]], vs[me.vertices[1]])._s = True
         for s in (self.verts, self.edges, self.faces):
             s.index_update()
 
@@ -863,13 +903,8 @@ class BMesh:
         self._load(obj._evaluated_geo())
 
     def to_mesh(self, mesh):
-        mesh._set_geo(self._geo())
-        for mv, v in zip(mesh.vertices, self.verts):
-            mv.select = v.select
-        for mf, f in zip(mesh.polygons, self.faces):
-            mf.select = f.select
-        for me, e in zip(mesh.edges, self.edges):
-            me.select = e.select
+        mesh._set_geo(self._geo(), {"_v": [v._s for v in self.verts], "_e": [e._s for e in self.edges],
+                                    "_p": [f._s for f in self.faces]})
 
 
 def new(use_operators=True):

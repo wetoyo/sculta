@@ -13,8 +13,15 @@ bevel.width, bevel.segments = 0.1, 3
 
 - The scene starts empty. Visible mesh, curve and text objects become parts, with modifiers applied.
 - In MCP, objects and modifiers stay live between `eval` calls. Parts made in Sculta-Pipe appear in `bpy.data.objects`.
-- Open meshes are allowed. Use `--strict` or `strict: true` to require watertight parts.
+- Open and overlapping meshes are allowed and reported as `WARN` under an `OK` header. Use `--strict` or `strict: true` to make them errors.
+- `ERR` means the run failed, and the exit code is not zero.
 - Geometry features Sculta lacks stop with an error. Render, world and animation settings are accepted.
+
+## How it works
+
+The script runs in your own Python. Sculta supplies its own `bpy`, `bmesh` and `mathutils`, which hold the scene and do the simple edits. Booleans, bevels, subdivision, remeshing, files and renders go to the Rust kernel.
+
+Time grows with the amount of geometry, not with the square of the object count. A set of 13 props made of about 2,200 small objects takes about 8 s, close to Blender itself.
 
 ## Supported
 
@@ -59,7 +66,7 @@ These run, with a warning, but the result differs from Blender.
 | Renders | PNG preview up to 2048 px, not Cycles or EEVEE |
 | Saving `.blend` | Needs Blender installed, otherwise nothing is saved |
 
-Edge order on UV spheres differs from Blender, so `edges[i]` can pick another edge there. The npm (WASM) build does not run Blender Python.
+Edge order on UV spheres differs from Blender, so `edges[i]` can pick another edge there. The npm (WASM) build does not run Blender Python and says to use the native one.
 
 ## Settings
 

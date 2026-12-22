@@ -85,7 +85,8 @@ pub fn eval_blender_python(
                 .into_bytes(),
         );
     }
-    let mut obs = scene.observe(t0.elapsed().as_secs_f64() * 1000.0, Some(&prev));
+    let obs = scene.observe(t0.elapsed().as_secs_f64() * 1000.0, Some(&prev));
+    let mut obs = defects_are_warnings(scene, obs);
     scene.take_notes();
     scene.take_warnings();
     let printed = printed.trim_end();
@@ -94,6 +95,29 @@ pub fn eval_blender_python(
         obs.text.push_str(printed);
     }
     Ok(obs)
+}
+
+/// [`Scene::observe`] between evals, treating a scene last changed by Blender Python as
+/// [`eval_blender_python`] does.
+pub fn observe(scene: &Scene) -> Observation {
+    let obs = scene.observe(0.0, None);
+    if scene.assets.contains_key(STATE_ASSET) {
+        defects_are_warnings(scene, obs)
+    } else {
+        obs
+    }
+}
+
+/// Open and overlapping meshes are normal in Blender scripts. Unless strict checks are on they do not
+/// fail the run, so they stay warnings under an `OK` header.
+fn defects_are_warnings(scene: &Scene, mut obs: Observation) -> Observation {
+    if !obs.ok && !scene.strict_manifold {
+        obs.ok = true;
+        if let Some(rest) = obs.text.strip_prefix("ERR ") {
+            obs.text = format!("OK {rest}");
+        }
+    }
+    obs
 }
 
 fn fingerprint(mesh: &PolyMesh) -> String {

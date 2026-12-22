@@ -155,7 +155,7 @@ class ID(Strict):
     _coll = None
 
     def __init__(self, name):
-        self._init(_name=name, _props={}, users=1, use_fake_user=False, library=None, tag=False, asset_data=None)
+        self._init(_name=name, _listed=False, _props={}, users=1, use_fake_user=False, library=None, tag=False, asset_data=None)
 
     @property
     def name(self):
@@ -164,7 +164,10 @@ class ID(Strict):
     @name.setter
     def name(self, val):
         c = getattr(data, self._coll, None) if self._coll else None
-        self._name = val if c is None else c._unique(str(val), self)
+        if c is None:
+            self._name = val
+        else:
+            c._rename(self, str(val))
 
     name_full = name
     is_evaluated = False
@@ -215,18 +218,34 @@ class DataColl:
 
     def __init__(self, cls, make=None):
         self._cls, self._make, self._items = cls, make, []
+        self._names, self._next = set(), {}  # names in use; base name -> first number that may be free
 
-    def _unique(self, name, me=None):
-        taken = {x._name for x in self._items if x is not me}
-        if name not in taken:
+    def _unique(self, name):
+        if name not in self._names:
             return name
-        base, i = re.sub(r"\.\d{3,}$", "", name), 1
-        while "%s.%03d" % (base, i) in taken:
+        base = re.sub(r"\.\d{3,}$", "", name)
+        i = self._next.get(base, 1)
+        while "%s.%03d" % (base, i) in self._names:
             i += 1
+        self._next[base] = i
         return "%s.%03d" % (base, i)
 
+    def _release(self, name):
+        self._names.discard(name)
+        base, dot, number = name.rpartition(".")
+        if dot and number.isdigit() and base in self._next:
+            self._next[base] = max(1, min(self._next[base], int(number)))
+
+    def _rename(self, x, name):
+        if x._listed:
+            self._release(x._name)
+        x._name = self._unique(name)
+        if x._listed:
+            self._names.add(x._name)
+
     def _add(self, x):
-        x._name = self._unique(x._name, x)
+        x._name, x._listed = self._unique(x._name), True
+        self._names.add(x._name)
         self._items.append(x)
         return x
 
@@ -234,17 +253,21 @@ class DataColl:
         return self._add((self._make or self._cls)(name or self._cls.__name__, *a, **k))
 
     def remove(self, x, do_unlink=True, **k):
-        self._items = [i for i in self._items if i is not x]
+        if x in self._items:
+            self._items.remove(x)
+            if getattr(x, "_listed", False):
+                self._release(x._name)
+                x._listed = False
         if isinstance(x, Object):
             for c in data.collections._items + [context.scene.collection]:
-                c._objects[:] = [o for o in c._objects if o is not x]
-            for o in self._items:
-                if o.parent is x:
-                    o.parent = None
+                if x in c._objects:
+                    c._objects.remove(x)
+            for o in [o for o in self._items if o._parent is x]:
+                o.parent = None
             if context._active is x:
                 context._active = None
         elif isinstance(x, Mesh):
-            for o in [o for o in data.objects._items if o.data is x]:
+            for o in [o for o in data.objects._items if o._data is x]:
                 data.objects.remove(o)
         elif isinstance(x, Collection):
             for c in data.collections._items + [context.scene.collection]:
@@ -315,6 +338,10 @@ class MeshVertex:
         return Vector(self._mesh._geo().vert_normals()[self.index])
 
 
+def _edge_data(x):
+    return {k: x[k] for k in ("crease", "bevel", "seam", "sharp") if x.get(k)}
+
+
 class MeshEdge:
     __slots__ = ("vertices", "select", "index", "crease", "bevel_weight", "use_seam", "use_edge_sharp", "hide",
                  "is_loose")
@@ -329,8 +356,8 @@ class MeshEdge:
         return tuple(sorted(self.vertices))
 
     def _x(self):
-        x = {"crease": self.crease, "bevel": self.bevel_weight, "seam": self.use_seam, "sharp": self.use_edge_sharp}
-        return {k: v for k, v in x.items() if v}
+        return _edge_data({"crease": self.crease, "bevel": self.bevel_weight, "seam": self.use_seam,
+                           "sharp": self.use_edge_sharp})
 
 
 class MeshPolygon:
@@ -466,10 +493,21 @@ class Mesh(ID):
             return self.__dict__[slot]
         return property(get)
 
-    vertices, edges, polygons = _view("_v"), _view("_e"), _view("_p")
+    def _elems(slot):  # noqa: N805
+        def get(self):
+            self._need()
+            x = self.__dict__[slot]
+            if x is None:
+                x = self.__dict__[slot] = Named(getattr(self, "_make" + slot)(self._g))
+                for e, s in zip(x, self._picked.get(slot, ())):
+                    e.select = s
+            return x
+        return property(get)
+
+    vertices, edges, polygons = _elems("_v"), _elems("_e"), _elems("_p")
     uv_layers, attributes, materials = _view("_uvs"), _view("_attrs"), _view("_mats")
     color_attributes = vertex_colors = attributes
-    del _view
+    del _view, _elems
     shape_keys = None
     is_editmode = property(lambda s: s._edit is not None)
 
@@ -487,40 +525,60 @@ class Mesh(ID):
                 k += 1
         return out
 
-    def _set_geo(self, g):
+    def _set_geo(self, g, picked=None):
+        """Keep `g`; vertex, edge and polygon objects are made when a script first looks at them.
+        `picked` holds their selection, by slot. Without it everything is selected."""
         self._lazy = None
-        self._v = Named(MeshVertex(self, i, p) for i, p in enumerate(g.v))
-        loose = set(g.loose)
-        self._e = Named()
-        for i, k in enumerate(g.order()):
-            key = tuple(sorted(k))
-            self._e.append(MeshEdge(i, k, g.e.get(key, {}), key in loose))
-        polys, start = Named(), 0
-        for i, f in enumerate(g.f):
-            polys.append(MeshPolygon(self, i, f, start, g.m[i], g.s[i]))
-            start += len(f)
-        self._p, self._uvs, self._attrs = polys, _UVLayers(), _Attributes()
+        g = g.copy()
+        g.o = g.order()
+        if g.e or g.loose:
+            keys, loose = [(a, b) if a < b else (b, a) for a, b in g.o], set(g.loose)
+            g.e = {k: x for k, x in ((k, _edge_data(g.e.get(k, {}))) for k in keys) if x}
+            g.loose = [k for k in keys if k in loose]
+        self._g, self._picked = g, picked or {}
+        self._v = self._e = self._p = None
+        self._uvs, self._attrs = _UVLayers(), _Attributes()
         self._uvs._mesh = self._attrs._mesh = self
         if g.uv:
             for d, uv in zip(self._uvs.new().data, [c for f in g.uv for c in f]):
                 d.uv = uv
 
+    def _make_v(self, g):
+        return (MeshVertex(self, i, p) for i, p in enumerate(g.v))
+
+    def _make_e(self, g):
+        loose = set(g.loose)
+        for i, (a, b) in enumerate(g.o):
+            k = (a, b) if a < b else (b, a)
+            yield MeshEdge(i, (a, b), g.e.get(k, {}), k in loose)
+
+    def _make_p(self, g):
+        start = 0
+        for i, f in enumerate(g.f):
+            yield MeshPolygon(self, i, f, start, g.m[i], g.s[i])
+            start += len(f)
+
+    def _selected(self, slot):
+        """Selection of the elements in a slot, or None when all are selected."""
+        self._need()
+        x = self.__dict__[slot]
+        return self._picked.get(slot) if x is None else [e.select for e in x]
+
     def _geo(self):
         self._need()
-        uv = None
+        uv, g, vs, es, ps = None, self._g, self._v, self._e, self._p
         if self._uvs:
+            ps = self.polygons
             flat = [list(d.uv) for d in self._uvs[0].data]
-            if len(flat) == sum(len(p.vertices) for p in self._p):
-                uv = [flat[p.loop_start:p.loop_start + len(p.vertices)] for p in self._p]
-        g = Geo([v._co._v for v in self._v], [p.vertices for p in self._p], [p.material_index for p in self._p],
-                [p.use_smooth for p in self._p], uv=uv, o=[e.vertices for e in self._e])
-        for e in self._e:
-            x = e._x()
-            if x:
-                g.e[e.key] = x
-            if e.is_loose:
-                g.loose.append(e.key)
-        return g
+            if len(flat) == sum(len(p.vertices) for p in ps):
+                uv = [flat[p.loop_start:p.loop_start + len(p.vertices)] for p in ps]
+        v = g.v if vs is None else [v._co._v for v in vs]
+        f, m, s = (g.f, g.m, g.s) if ps is None else (
+            [p.vertices for p in ps], [p.material_index for p in ps], [p.use_smooth for p in ps])
+        if es is None:
+            return Geo(v, f, m, s, {k: dict(x) for k, x in g.e.items()}, g.loose, uv, list(g.o))
+        return Geo(v, f, m, s, {e.key: x for e, x in ((e, e._x()) for e in es) if x},
+                   [e.key for e in es if e.is_loose], uv, [e.vertices for e in es])
 
     def from_pydata(self, vertices, edges, faces, shade_flat=True):
         vs = [tuple(float(c) for c in v) for v in vertices]
@@ -1685,13 +1743,13 @@ class _ObjList(list):
         self._items, self._kind = items, kind
 
     def link(self, x):
-        if any(i is x for i in self._items):
+        if x in self._items:
             raise RuntimeError("Error: %s '%s' already in collection" % (self._kind, x.name))
         self._items.append(x)
         self.append(x)
 
     def unlink(self, x):
-        if not any(i is x for i in self._items):
+        if x not in self._items:
             raise RuntimeError("Error: %s '%s' not in collection" % (self._kind, x.name))
         self._items[:] = [i for i in self._items if i is not x]
         self[:] = self._items
@@ -1952,8 +2010,11 @@ class _Stub(DataColl):
         super().__init__(_StubID)
         self._kind = kind
 
-    def _unique(self, name, me=None):
+    def _unique(self, name):
         return name
+
+    def _rename(self, x, name):
+        x._name = name
 
     def _add(self, x):
         x._name = x.name
@@ -1984,7 +2045,7 @@ class _Missing(DataColl):
 _startup = {"Cube": "MESH", "Light": "LIGHT", "Camera": "CAMERA"}
 data = BlendData()
 context = Context()
-data.scenes._items.append(context.scene)
+data.scenes._add(context.scene)
 
 path = _mod("path")
 path.abspath = lambda p, **k: os.path.join(os.getcwd(), p[2:]) if str(p).startswith("//") else str(p)
