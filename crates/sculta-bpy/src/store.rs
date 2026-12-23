@@ -4,6 +4,7 @@
 //! at. Every stored mesh is immutable: a command makes a new one. The results match the Python versions
 //! element for element, including the order of vertices, faces and edges.
 
+use crate::search::{vec3, Hit, Search};
 use crate::wire::WireMesh;
 use sculta_core::math::Vec3;
 use sculta_core::PolyMesh;
@@ -37,7 +38,7 @@ impl Hasher for IntHasher {
 }
 
 type IntMap<K, V> = HashMap<K, V, BuildHasherDefault<IntHasher>>;
-type P3 = [f64; 3];
+pub type P3 = [f64; 3];
 type Pair = (u32, u32);
 
 fn key(a: u32, b: u32) -> Pair {
@@ -766,6 +767,8 @@ impl<'a> Reader<'a> {
 #[derive(Default)]
 pub struct Store {
     geos: IntMap<u32, Rc<Geo>>,
+    /// Search trees of the meshes a script has aimed at.
+    searches: IntMap<u32, Rc<Search>>,
     /// First failure of a queued command, reported at the next question.
     failed: Option<String>,
 }
@@ -798,6 +801,7 @@ impl Store {
         if op == FREE {
             let id = r.u32()?;
             self.geos.remove(&id);
+            self.searches.remove(&id);
             return Ok(Vec::new());
         }
         if op >= ASK {
@@ -982,6 +986,74 @@ impl Store {
         Ok(out)
     }
 
+    fn search(&mut self, id: u32) -> Result<Rc<Search>, String> {
+        if let Some(s) = self.searches.get(&id) {
+            return Ok(Rc::clone(s));
+        }
+        let g = self.get(id)?;
+        let made = Rc::new(Search::new(&g.v, (0..g.faces()).map(|i| g.face(i))));
+        self.searches.insert(id, Rc::clone(&made));
+        Ok(made)
+    }
+
+    /// Batch of rays or points against one mesh. Each hit is a face, place, normal and distance; face -1 is
+    /// a miss.
+    fn find(&mut self, id: u32, g: &Geo, r: &mut Reader<'_>) -> Result<Vec<u8>, String> {
+        let tree = self.search(id)?;
+        let kind = r.u8()?;
+        let mut out = Vec::new();
+        if kind == FIND_OVERLAP {
+            let other = r.u32()?;
+            for (a, b) in tree.overlap(&*self.search(other)?) {
+                out.extend(a.to_le_bytes());
+                out.extend(b.to_le_bytes());
+            }
+            return Ok(out);
+        }
+        let (limit, n) = (r.f64()?, r.count()?);
+        let mut put = |h: Option<Hit>| {
+            let (face, h) = h.map_or((-1.0, [0.0; 7]), |h| {
+                let (p, n) = (h.at, h.normal);
+                (f64::from(h.face), [p.x, p.y, p.z, n.x, n.y, n.z, h.dist])
+            });
+            out.extend(std::iter::once(face).chain(h).flat_map(f64::to_le_bytes));
+        };
+        if kind == FIND_RAY {
+            for c in r
+                .points(n.checked_mul(2).ok_or("too many rays")?)?
+                .chunks_exact(2)
+            {
+                let dir = unit(c[1]);
+                put(if dir == [0.0; 3] {
+                    None
+                } else {
+                    tree.ray(vec3(c[0]), vec3(dir), limit)
+                });
+            }
+            return Ok(out);
+        }
+        let points = r.points(n)?;
+        let normals = if kind == FIND_SMOOTH {
+            g.vert_normals(&(0..g.faces()).map(|i| g.face_normal(i)).collect::<Vec<_>>())
+        } else {
+            Vec::new()
+        };
+        for p in points.into_iter().map(vec3) {
+            match kind {
+                FIND_NEAREST => put(tree.nearest(p, limit)),
+                FIND_SMOOTH => put(tree.nearest_smooth(p, limit, &normals)),
+                FIND_VERTEX => put(tree.nearest_vertex(p, limit)),
+                FIND_WITHIN => tree
+                    .within(p, limit)
+                    .into_iter()
+                    .map(Some)
+                    .for_each(&mut put),
+                _ => return Err(format!("unknown search {kind}")),
+            }
+        }
+        Ok(out)
+    }
+
     fn ask(&mut self, op: u8, id: u32, r: &mut Reader<'_>) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         let g = Rc::clone(self.get(id)?);
@@ -1059,6 +1131,7 @@ impl Store {
                 let made = Geo::from_wire(&w);
                 self.geos.insert(dst, Rc::new(made));
             }
+            ASK_SEARCH => return self.find(id, &g, r),
             _ => return Err(format!("unknown mesh question {op}")),
         }
         Ok(out)
@@ -1090,3 +1163,10 @@ const ASK_ATTRS: u8 = 131;
 const ASK_ALL: u8 = 132;
 const ASK_BOUNDS: u8 = 133;
 const ASK_SUBSURF: u8 = 134;
+const ASK_SEARCH: u8 = 135;
+const FIND_RAY: u8 = 0;
+const FIND_NEAREST: u8 = 1;
+const FIND_SMOOTH: u8 = 2;
+const FIND_VERTEX: u8 = 3;
+const FIND_WITHIN: u8 = 4;
+const FIND_OVERLAP: u8 = 5;

@@ -93,7 +93,8 @@ def weld_map(pts, dist, movable=None):
 
 # Commands of the kernel's mesh store; kept in step with store.rs.
 (_FREE, _NEW, _WELD, _NORMALS, _SOLIDIFY, _ATTRS, _COORDS, _DELETE, _JOIN, _TRANSFORM, _BALL) = range(1, 12)
-(_ASK_INFO, _ASK_COORDS, _ASK_FACES, _ASK_ATTRS, _ASK_ALL, _ASK_BOUNDS, _ASK_SUBSURF) = range(128, 135)
+(_ASK_INFO, _ASK_COORDS, _ASK_FACES, _ASK_ATTRS, _ASK_ALL, _ASK_BOUNDS, _ASK_SUBSURF,
+ _ASK_SEARCH) = range(128, 136)
 _MIXED = 0xFFFFFFFF
 _u32s, _head = struct.Struct("<I").pack, struct.Struct("<BII").pack
 #: Off, every operation runs in Python. The tests compare both.
@@ -212,9 +213,10 @@ class Geo:
         self.loose, self.o, self.e, self.uv = pairs[:nl], pairs[nl:], {}, None
         return self
 
-    def ref(self):
-        """The stored mesh, sending it over first if need be. None if it has data the store lacks."""
-        if self._r or not STORE or self.e or self.uv:
+    def ref(self, shape_only=False):
+        """The stored mesh, sending it over first if need be. None if it has data the store lacks, unless only
+        the shape matters."""
+        if self._r or not shape_only and (not STORE or self.e or self.uv):
             return self._r
         chain = itertools.chain.from_iterable
         try:
@@ -229,6 +231,8 @@ class Geo:
                 _per_face(self.s), array("I", chain(self.loose)).tobytes(),
                 array("I", chain(self.o or ())).tobytes())))
         except (OverflowError, TypeError):
+            if shape_only:
+                raise
             return None
         return r
 
@@ -937,6 +941,7 @@ class BMVertSeq(_ElemSeq):
         for e in v.link_edges:
             self._bm.edges.remove(e)
         self._drop(v)
+        self._bm._cut = True
 
 
 class BMEdgeSeq(_ElemSeq):
@@ -1014,6 +1019,7 @@ class BMesh:
         self._light = None      # its vertices, when only those have been asked for
         self._lent = None       # weak: result of the operator that made it, not read yet
         self._picked, self._numbered = (False,) * 3, False
+        self._cut = False       # vertices were removed, so numbers no longer match the mesh it came from
 
     def _defer(self, g, picked=(False,) * 3, numbered=False):
         """Take over a Geo without making elements; False if this mesh is not empty or `g` cannot wait."""
@@ -1077,7 +1083,7 @@ class BMesh:
         return self._later is not None and items is seq
 
     def clear(self):
-        self._later = self._light = self._lent = None
+        self._later, self._light, self._lent, self._cut = None, None, None, True
         for s in (self.faces, self.edges, self.verts):
             s._d, s._cache = {}, None
 
@@ -1209,6 +1215,7 @@ class BMesh:
         if all(p is True or p is False for p in picked) and self._defer(g, tuple(picked), True):
             return
         empty = not self.verts
+        self._cut = self._cut or not empty
         vs, fs = self._load(g)
         for new, picked in zip((vs, fs), (mesh._selected("_v"), mesh._selected("_p"))):
             for x, s in zip(new, [picked is None] * len(new) if picked in (None, False) else picked):
@@ -1231,10 +1238,11 @@ class BMesh:
         if self._later is not None:
             g, (v, e, f) = self._geo(), self._picked
             if self._later is not None:
-                mesh._set_geo(g, {"_v": [x._s for x in self._light] if self._light else v, "_e": e, "_p": f})
+                mesh._set_geo(g, {"_v": [x._s for x in self._light] if self._light else v, "_e": e, "_p": f},
+                              not self._cut)
                 return
         mesh._set_geo(self._geo(), {"_v": [v._s for v in self.verts], "_e": [e._s for e in self.edges],
-                                    "_p": [f._s for f in self.faces]})
+                                    "_p": [f._s for f in self.faces]}, not self._cut)
 
 
 def new(use_operators=True):
@@ -1421,7 +1429,7 @@ def delete(bm, geom, context="VERTS"):
         if g:
             for v in geom:
                 v._bm = None
-            bm._later, bm._light = g, [v for v in bm._light if v._bm]
+            bm._later, bm._light, bm._cut = g, [v for v in bm._light if v._bm], True
             for i, v in enumerate(bm._light):
                 v._i = i
         if g or not geom:
@@ -1492,6 +1500,7 @@ def remove_doubles(bm, verts, dist):
             n, g = len(verts), bm._later._do(_WELD, struct.pack("<d", dist))
             if g:
                 bm._later = g
+                bm._cut = bm._cut or len(verts) != n
                 return n - len(verts)
     verts = list(verts)
     rep = weld_map([v._co._v for v in verts], dist)
@@ -1563,6 +1572,65 @@ def join_faces(bm, faces):
         if not v._edges:
             bm.verts.remove(v)
     return bm.faces._make(loop, area)
+
+
+def collapse(bm, edges):
+    """Shrink each connected run of edges to a point."""
+    group = {}
+    for e in edges:
+        a, b = (group.setdefault(v, [v]) for v in e.verts)
+        if a is not b:
+            a += b
+            for v in b:
+                group[v] = a
+    ends = {}
+    for e in edges:  # every edge counts both its ends
+        for v in e.verts:
+            ends.setdefault(id(group[v]), []).append(tuple(v._co._v))
+    for vs in {id(g): g for g in group.values()}.values():
+        pts = ends[id(vs)]
+        vs[0].co = [sum(c) / len(pts) for c in zip(*pts)]
+        merge_verts(bm, {v: vs[0] for v in vs[1:]})
+
+
+def dissolve_degenerate(bm, edges, dist):
+    """Remove edges without length and corners or faces without area, leaving no gaps."""
+    edges, dist = list(edges), max(dist, 1e-12)
+    ends = dict.fromkeys(v for e in edges for v in e.verts)
+    collapse(bm, [e for e in edges if e.calc_length() < dist])
+    todo = list(dict.fromkeys(f for v in ends for f in v.link_faces))
+    for _ in range(20 * len(todo) + 20):  # each step normally settles a face; never go round in circles
+        if not todo:
+            break
+        f = todo.pop()
+        vs = f._verts if f._bm else ()
+        for i, v in enumerate(vs):
+            near, far = sorted((vs[i - 1], vs[(i + 1) % len(vs)]), key=lambda x: (x._co - v._co).length)
+            u, w = near._co - v._co, far._co - v._co
+            if u.dot(w) <= 0 or (u - w * (u.dot(w) / w.dot(w))).length >= dist \
+                    or not (v in ends and near in ends and far in ends):
+                continue
+            spike = (near._co - far._co).length < dist  # cut it off where its sides meet
+            long = _find_edge(v, far)
+            others = [] if spike else [x for x in long._faces if x is not f]
+            if any(near in x._verts for x in others):
+                continue
+            for x in others:  # the long side gains the corner that lies on it
+                ring = list(x._verts)
+                k = ring.index(v)
+                ring.insert(k + 1 if ring[(k + 1) % len(ring)] is far else k, near)
+                bm.faces.remove(x)
+                todo.append(bm.faces._make(ring, x))
+            rest = [x for x in vs if x is not v]
+            bm.faces.remove(f)
+            if len(rest) > 2 and not bm.faces.get(rest):
+                todo.append(bm.faces._make(rest, f))
+            if spike:
+                merge_verts(bm, {far: near})
+                todo += near.link_faces
+            elif not long._faces:
+                bm.edges.remove(long)
+            break
 
 
 def _dissolve_two_edge_verts(bm, verts, angle=None):
@@ -1960,9 +2028,10 @@ def convex_hull(points):
     return list(faces)
 
 
-def solidify_geo(g, thickness, offset=-1.0, rim=True, even=False, flip=False, rim_mat=0):
+def solidify_geo(g, thickness, offset=-1.0, rim=True, even=False, flip=False, rim_mat=0, weights=None):
     """Blender's simple solidify: shells at (offset -+ 1) / 2 of the thickness along vertex normals."""
-    stored = g._do(_SOLIDIFY, struct.pack("<2d3Bd", thickness, offset, bool(rim), bool(even), bool(flip), rim_mat))
+    stored = weights is None and g._do(
+        _SOLIDIFY, struct.pack("<2d3Bd", thickness, offset, bool(rim), bool(even), bool(flip), rim_mat))
     if stored:
         return stored
     vn = g.vert_normals()
@@ -1973,6 +2042,8 @@ def solidify_geo(g, thickness, offset=-1.0, rim=True, even=False, flip=False, ri
             for i in f:
                 acc[i].append(sum(a * b for a, b in zip(n, vn[i])))
         scale = [1.0 / max(0.1, sum(c) / len(c)) if c else 1.0 for c in acc]
+    if weights:
+        scale = [a * b for a, b in zip(scale, weights)]
     outer, inner = (offset + 1) * thickness / 2, (offset - 1) * thickness / 2
     edges, nv, nf = g.edges(), len(g.v), len(g.f)
 
@@ -2441,6 +2512,16 @@ def op_dissolve_verts(bm, verts=(), use_face_split=False, use_boundary_tear=Fals
 def op_dissolve_limit(bm, angle_limit=0.0, use_dissolve_boundaries=False, verts=(), edges=(), delimit=None):
     dissolve_limit(bm, angle_limit, list(verts), list(edges))
     return {"region": []}
+
+
+@_op
+def op_dissolve_degenerate(bm, dist=0.0, edges=()):
+    dissolve_degenerate(bm, edges, dist)
+
+
+@_op
+def op_collapse(bm, edges=(), uvs=False):
+    collapse(bm, list(edges))
 
 
 @_op

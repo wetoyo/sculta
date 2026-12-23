@@ -7,6 +7,7 @@ import _sculta as S
 import _sculta_modifiers as M
 import bmesh as B
 import bpy
+from _sculta_search import stale
 from bmesh import Geo
 from mathutils import Euler, Matrix, Vector
 
@@ -19,8 +20,7 @@ _IGNORED = {"view3d", "screen", "outliner", "ed", "anim", "nla", "sound", "prefe
             "material", "collection", "extensions", "geometry"}
 _IGNORED_OPS = {"object.light_add", "mesh.customdata_custom_splitnormals_clear", "object.lightprobe_add",
                 "object.speaker_add", "object.constraint_add", "object.visual_transform_apply", "mesh.select_similar",
-                "mesh.customdata_custom_splitnormals_add", "object.vertex_group_assign", "object.vertex_group_add",
-                "mesh.mark_freestyle_edge", "object.gpencil_add", "object.paths_calculate"}
+                "mesh.customdata_custom_splitnormals_add", "mesh.mark_freestyle_edge", "object.gpencil_add", "object.paths_calculate"}
 
 
 def op(name):
@@ -44,10 +44,13 @@ class _Op:
             for k in [k for k in kw if k not in known]:
                 S.warn("bpy.ops.%s: ignored %s" % (self._name, k))
                 del kw[k]
-        if over is None:
-            return fn(**kw) or set(FIN)
-        with bpy.context.temp_override(**over):
-            return fn(**kw) or set(FIN)
+        try:
+            if over is None:
+                return fn(**kw) or set(FIN)
+            with bpy.context.temp_override(**over):
+                return fn(**kw) or set(FIN)
+        finally:
+            stale()
 
     def poll(self, *a, **k):
         return True
@@ -180,7 +183,7 @@ def add_mesh(name, g, location, rotation, scale=None):
     loc = Vector(c.scene.cursor.location if location is None else location)
     if c.edit_object is not None:
         o = c.edit_object
-        g.transform(o.matrix_world.inverted_safe()
+        g.transform(o._world().inverted_safe()
                     @ Matrix.LocRotScale(loc, Euler(rotation), Vector(scale or (1, 1, 1))))
         bm = o._data._edit
         vs, fs = bm._load(g)
@@ -362,6 +365,45 @@ def armature_add(**k):
 
 # ---------------------------------------------------------------- object operators
 
+@op("object.vertex_group_add")
+def vertex_group_add():
+    active(("MESH",)).vertex_groups.new("Group")
+
+
+@op("object.vertex_group_assign")
+def vertex_group_assign():
+    for o, bm in edits():
+        g = o.vertex_groups.active or o.vertex_groups.new("Group")
+        g.add([i for i, v in enumerate(bm.verts) if v.select], ctx().tool_settings.vertex_group_weight)
+
+
+@op("object.vertex_group_remove")
+def vertex_group_remove(all=False, all_unlocked=False):
+    groups = active(("MESH",)).vertex_groups
+    if all or all_unlocked:
+        groups.clear()
+    elif groups:
+        groups.remove(groups.active)
+
+
+@op("object.shape_key_add")
+def shape_key_add(from_mix=True):
+    active(("MESH",)).shape_key_add(from_mix=from_mix)
+
+
+@op("object.shape_key_remove")
+def shape_key_remove(all=False, apply_mix=False):
+    o = active(("MESH",))
+    if apply_mix and o._data.shape_keys:
+        g = o._keyed_geo()
+        o._data.shape_keys = None
+        o._data._set_geo(g)
+    elif all:
+        o.shape_key_clear()
+    elif o.active_shape_key:
+        o.shape_key_remove(o.active_shape_key)
+
+
 @op("object.mode_set")
 def mode_set(mode="OBJECT", toggle=False):
     o = active()
@@ -500,14 +542,21 @@ def shade_smooth_by_angle(angle=math.radians(30), keep_sharp_edges=True):
 @op("object.join")
 def object_join():
     a = active(("MESH",))
-    inv, mats = a.matrix_world.inverted_safe(), a._data.materials
+    inv, mats = a._world().inverted_safe(), a._data.materials
     g = a._data._geo()
     if not len(mats):
         mats.append(None)
     others = [o for o in selected() if o is not a and o.type == "MESH"]
+    parts = [(a._data, 0, None)]  # with weights or shape keys: mesh, its first vertex, and where it moves
+    count = g.info()[0] if any(o._data._groups or o._data.shape_keys for o in (a, *others)) else None
 
     def moved(o):
-        h = o._data._geo().transform(inv @ o.matrix_world)
+        nonlocal count
+        to = inv @ o._world()
+        h = o._data._geo().transform(to)
+        if count is not None:
+            parts.append((o._data, count, to))
+            count += h.info()[0]
         src, slot = list(o._data.materials) or [None], {}
         for i, m in enumerate(src):
             at = next((k for k, x in enumerate(mats) if x is m), None)
@@ -517,11 +566,43 @@ def object_join():
             slot[i] = at
         return h, list(slot.values())
     g.extend(map(moved, others))
-    a._data._set_geo(g)
+    if count is None:
+        a._data._set_geo(g)
+    else:
+        _join_weights(a._data, parts, g)
     if all(m is None for m in mats):
         del mats[:]
     for o in others:
         bpy.data.objects.remove(o)
+
+
+def _join_weights(d, parts, g):
+    """Take `g`, with the vertex groups and shape keys of all its parts matched by name."""
+    groups, names = {}, []
+    for me, first, _ in parts:
+        for x in me._groups:
+            groups.setdefault(x._name, {}).update((i + first, w) for i, w in x._w.items())
+        names += [k._name for k in me.shape_keys.key_blocks if k._name not in names] if me.shape_keys else []
+    shapes = []
+    for name in names:
+        pts = []
+        for me, _, to in parts:
+            keys = me.shape_keys and me.shape_keys.key_blocks
+            own = keys and (keys.get(name) or keys[0])._co() or me._geo().peek(True).v
+            pts += own if to is None else [(to @ Vector(p))._v for p in own]
+        shapes.append((name, pts))
+    old, d.shape_keys = d.shape_keys, None
+    d._groups.clear()
+    d._set_geo(g)
+    for name, w in groups.items():
+        d._groups.new(name)._w = w
+    if not names:
+        return
+    d.shape_keys = bpy.ShapeKeys(d)
+    for name, pts in shapes:
+        d.shape_keys._add(name, pts)._value = 0.0
+    if old:
+        d.shape_keys._like(old)
 
 
 def _users(d):
@@ -543,9 +624,9 @@ def transform_apply(location=True, rotation=True, scale=True, properties=True, i
         keep = Matrix.LocRotScale(None if location else o._loc, None if rotation else o._rot3(),
                                   None if scale else o._scl)
         bake = keep.inverted_safe() @ basis
-        kids = [(c, c.matrix_world) for c in o.children]
+        kids = [(c, c._world()) for c in o.children]
         if o.type == "MESH":
-            d._set_geo(d._geo().transform(bake))
+            d._bake(bake)
         elif o.type == "CURVE":
             k = bake.to_scale()
             for s in d.splines:
@@ -559,7 +640,7 @@ def transform_apply(location=True, rotation=True, scale=True, properties=True, i
             raise RuntimeError("Error: Font objects can only have their scale applied; convert to a mesh first")
         o.matrix_basis = keep
         for c, w in kids:
-            c.matrix_parent_inverse = o.matrix_world.inverted_safe()
+            c.matrix_parent_inverse = o._world().inverted_safe()
             c.matrix_world = w
 
 
@@ -568,7 +649,7 @@ def origin_set(type="GEOMETRY_ORIGIN", center="MEDIAN"):
     for o in selected() or [active()]:
         if o.type != "MESH":
             continue
-        g, mw = o._data._geo(), o.matrix_world
+        g, mw = o._data._geo(), o._world()
         if not g.v:
             continue
         if type == "ORIGIN_CURSOR":
@@ -596,7 +677,7 @@ def origin_set(type="GEOMETRY_ORIGIN", center="MEDIAN"):
             c = c / tot if tot else Vector()
         else:
             c = Vector([sum(p[k] for p in g.v) / len(g.v) for k in range(3)])
-        o._data._set_geo(g.transform(Matrix.Translation(-c)))
+        o._data._bake(Matrix.Translation(-c))
         if type != "GEOMETRY_ORIGIN":
             m = mw @ Matrix.Translation(c)
             o.matrix_world = m
@@ -623,6 +704,8 @@ def modifier_apply(modifier="", apply_as="DATA", report=False, merge_customdata=
         raise RuntimeError("Error: Modifiers can only be applied to a mesh; use object.convert first")
     if o.mode == "EDIT":
         raise RuntimeError("Error: Modifiers cannot be applied in edit mode")
+    if o._data.shape_keys:
+        raise RuntimeError("Error: Modifier cannot be applied to a mesh with shape keys")
     if len(_users(o._data)) > 1:
         if not single_user:
             raise RuntimeError("Error: Modifiers cannot be applied to multi-user data")
@@ -680,9 +763,9 @@ def parent_set(type="OBJECT", xmirror=False, keep_transform=False):
         S.warn("parent type %s treated as OBJECT" % type)
     for o in selected():
         if o is not a:
-            w = o.matrix_world
+            w = o._world()
             o.parent = a
-            o.matrix_parent_inverse = a.matrix_world.inverted_safe()
+            o.matrix_parent_inverse = a._world().inverted_safe()
             o.matrix_world = w
 
 
@@ -691,7 +774,7 @@ def parent_no_inverse_set(keep_transform=False):
     a = active()
     for o in selected():
         if o is not a:
-            w = o.matrix_world
+            w = o._world()
             o.parent = a
             if keep_transform:
                 o.matrix_world = w
@@ -700,7 +783,7 @@ def parent_no_inverse_set(keep_transform=False):
 @op("object.parent_clear")
 def parent_clear(type="CLEAR"):
     for o in selected():
-        w = o.matrix_world
+        w = o._world()
         o.parent = None
         if type == "CLEAR_KEEP_TRANSFORM":
             o.matrix_world = w
@@ -818,7 +901,7 @@ def _axes(orient_matrix, orient_type, objs):
     if orient_type == "NORMAL":
         n = Vector()
         for o, bm in edits():
-            r = o.matrix_world.inverted_safe().to_3x3().transposed()
+            r = o._world().inverted_safe().to_3x3().transposed()
             for f in sel(bm.faces) or [f for v in sel(bm.verts) for f in v.link_faces]:
                 n += r @ (f.normal * f.calc_area())
         return n.to_track_quat("Z", "Y").to_matrix() if n.length > 1e-12 else Matrix.Identity(3)
@@ -841,12 +924,12 @@ def _transform(make, center=None, orient_matrix=None, orient_type="GLOBAL"):
     """`make(axes)` returns a world-space 3x3; applied about the pivot to the selection."""
     if ctx().edit_object is not None:
         pairs = [(o, bm, sel(bm.verts)) for o, bm in edits()]
-        pts = [o.matrix_world @ v._co for o, _, vs in pairs for v in vs]
+        pts = [o._world() @ v._co for o, _, vs in pairs for v in vs]
         if not pts:
             return set(CAN)
         t = _about(_pivot(center, pts), make(_axes(orient_matrix, orient_type, [p[0] for p in pairs])))
         for o, _, vs in pairs:
-            m = o.matrix_world.inverted_safe() @ t @ o.matrix_world
+            m = o._world().inverted_safe() @ t @ o._world()
             B._move(vs, lambda p: m @ p)
         return set(FIN)
     chosen = selected()
@@ -855,9 +938,9 @@ def _transform(make, center=None, orient_matrix=None, orient_type="GLOBAL"):
         return set(CAN)
     r = make(_axes(orient_matrix, orient_type, objs))
     own = ctx().scene.tool_settings.__dict__.get("transform_pivot_point") == "INDIVIDUAL_ORIGINS" and center is None
-    p = _pivot(center, [o.matrix_world.translation for o in objs])
+    p = _pivot(center, [o._world().translation for o in objs])
     for o in objs:
-        mw = o.matrix_world
+        mw = o._world()
         o.matrix_world = _about(mw.translation if own else p, r) @ mw
     return set(FIN)
 
@@ -874,14 +957,14 @@ def translate(value=(0, 0, 0), orient_type="GLOBAL", orient_matrix=None, constra
     if ctx().edit_object is not None:
         w = _axes(orient_matrix, orient_type, [ctx().edit_object]) @ v
         for o, bm in edits():
-            d = o.matrix_world.inverted_safe().to_3x3() @ w
+            d = o._world().inverted_safe().to_3x3() @ w
             B._move(sel(bm.verts), lambda p: p + d)
         return set(FIN)
     chosen = selected()
     w = _axes(orient_matrix, orient_type, chosen) @ v
     for o in chosen:
         if o._parent not in chosen:
-            o.matrix_world = Matrix.Translation(w) @ o.matrix_world
+            o.matrix_world = Matrix.Translation(w) @ o._world()
 
 
 @op("transform.rotate")
@@ -905,15 +988,15 @@ def resize(value=(1, 1, 1), orient_type="GLOBAL", orient_matrix=None, center_ove
         objs = selected()
         if not objs:
             return set(CAN)
-        p = _pivot(center_override, [o.matrix_world.translation for o in objs])
+        p = _pivot(center_override, [o._world().translation for o in objs])
         for o in objs:
             if o._parent in objs:
                 continue
             m = o._rot3()
             o._scl[:] = [s * math.sqrt(sum((m[a][i] * v[a]) ** 2 for a in range(3))) * (-1 if min(v) < 0 and v[i] < 0 else 1)
                          for i, s in enumerate(o._scl)]
-            t = o.matrix_world.translation
-            w = o.matrix_world
+            t = o._world().translation
+            w = o._world()
             w.translation = p + (t - p) * Vector(v)
             o.matrix_world = w
         return set(FIN)
@@ -1196,7 +1279,7 @@ def mesh_merge(type="CENTER", uvs=False):
             groups = [vs]
         for g in groups:
             if type == "CURSOR":
-                c = o.matrix_world.inverted_safe() @ ctx().scene.cursor.location
+                c = o._world().inverted_safe() @ ctx().scene.cursor.location
             else:
                 c = g[0]._co.copy() if type == "FIRST" else g[-1]._co.copy() if type == "LAST" else B._mean(g)
             g[0].co = c
@@ -1292,6 +1375,13 @@ def dissolve_faces(use_verts=False):
                     r.select_set(True)
 
 
+@op("mesh.dissolve_degenerate")
+def mesh_dissolve_degenerate(threshold=0.0001):
+    for o, bm in edits():
+        B.dissolve_degenerate(bm, sel(bm.edges), threshold)
+        flush(bm)
+
+
 @op("mesh.dissolve_limited")
 def dissolve_limited(angle_limit=math.radians(5), use_dissolve_boundaries=False, delimit=None):
     for o, bm in edits():
@@ -1311,7 +1401,7 @@ def mesh_solidify(thickness=0.01):
 def mesh_spin(steps=12, dupli=False, angle=math.pi / 2, use_auto_merge=True, use_normal_flip=False, center=(0, 0, 0),
               axis=(0, 0, 1)):
     for o, bm in edits():
-        inv = o.matrix_world.inverted_safe()
+        inv = o._world().inverted_safe()
         last = B.spin(bm, geom(bm), inv @ Vector(center), inv.to_3x3() @ Vector(axis), (0, 0, 0), -angle, steps,
                       use_auto_merge, dupli)
         select_only(bm, last)
@@ -1477,8 +1567,8 @@ def mesh_poke(offset=0.0, use_relative_offset=False, center_mode="MEDIAN_WEIGHTE
 def mesh_bisect(plane_co=(0, 0, 0), plane_no=(0, 0, 0), use_fill=False, clear_inner=False, clear_outer=False,
                 threshold=0.0001, **k):
     for o, bm in edits():
-        inv = o.matrix_world.inverted_safe()
-        no = o.matrix_world.to_3x3().transposed() @ Vector(plane_no)
+        inv = o._world().inverted_safe()
+        no = o._world().to_3x3().transposed() @ Vector(plane_no)
         es = B.bisect_plane(bm, geom(bm), inv @ Vector(plane_co), no, threshold, clear_outer, clear_inner)
         new = B.fill_loops(bm, es) if use_fill and (clear_inner or clear_outer) else []
         select_only(bm, es + new)
@@ -1663,7 +1753,7 @@ def render(animation=False, write_still=False, use_viewport=False, layer="", sce
     if cam is None:
         S.warn("no scene camera: rendered an iso view")
     else:
-        mw, d = cam.matrix_world.normalized(), cam.data
+        mw, d = cam._world().normalized(), cam.data
         eye = mw.translation
         r = mw.to_3x3()
         spec = dict(eye=list(eye), target=list(eye + r @ Vector((0, 0, -1))), up=list(r @ Vector((0, 1, 0))),

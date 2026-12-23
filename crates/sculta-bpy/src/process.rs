@@ -24,6 +24,10 @@ const MODULES: &[(&str, &str)] = &[
     ("mathutils", include_str!("../python/mathutils.py")),
     ("bmesh", include_str!("../python/bmesh.py")),
     (
+        "_sculta_search",
+        include_str!("../python/_sculta_search.py"),
+    ),
+    (
         "_sculta_modifiers",
         include_str!("../python/_sculta_modifiers.py"),
     ),

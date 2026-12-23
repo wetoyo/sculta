@@ -4,6 +4,7 @@ import struct
 
 import _sculta as S
 import bmesh as B
+from _sculta_search import shrinkwrap
 from bmesh import Geo
 from mathutils import Matrix, Vector
 
@@ -44,8 +45,11 @@ def subsurf(g, m, obj):
 def bevel(g, m, obj):
     verts = m.affect == "VERTICES"
     if m.limit_method == "VGROUP":
-        S.unsupported("Bevel limited by vertex group")
-    if verts:
+        if verts:
+            S.unsupported("Vertex bevel limited by vertex group")
+        w = weights(g, m, obj)
+        elems = [k for k in _edges_by_angle(g, "NONE", 0) if w is None or min(w[k[0]], w[k[1]]) >= 0.5]
+    elif verts:
         elems = sorted({i for k in _edges_by_angle(g, "NONE", 0) for i in k})
     else:
         elems = _edges_by_angle(g, m.limit_method, m.angle_limit)
@@ -54,12 +58,12 @@ def bevel(g, m, obj):
 
 def boolean(g, m, obj):
     tools = [m.object] if m.operand_type == "OBJECT" else list(m.collection.all_objects if m.collection else [])
-    inv = obj.matrix_world.inverted()
+    inv = obj._world().inverted()
     for t in tools:
         if t is None:
             S.warn("Boolean '%s' on '%s' has no object" % (m.name, obj.name))
             continue
-        tg = t._evaluated_geo().copy().transform(inv @ t.matrix_world)
+        tg = t._evaluated_geo().copy().transform(inv @ t._world())
         if not tg.f:
             continue
         for what, x in ((obj.name, g), (t.name, tg)):
@@ -76,7 +80,7 @@ def boolean(g, m, obj):
 def mirror(g, m, obj):
     basis = Matrix.Identity(4)
     if m.mirror_object is not None:
-        basis = obj.matrix_world.inverted() @ m.mirror_object.matrix_world
+        basis = obj._world().inverted() @ m.mirror_object._world()
     inv = basis.inverted_safe()
     for ax in range(3):
         if not m.use_axis[ax]:
@@ -113,7 +117,7 @@ def array(g, m, obj):
         step += Vector(m.constant_offset_displace)
     t = Matrix.Translation(step)
     if m.use_object_offset and m.offset_object is not None:
-        t = t @ (obj.matrix_world.inverted() @ m.offset_object.matrix_world)
+        t = t @ (obj._world().inverted() @ m.offset_object._world())
     count = int(m.count)
     if m.fit_type != "FIXED_COUNT":
         length = m.fit_length
@@ -145,11 +149,40 @@ def array(g, m, obj):
 def solidify(g, m, obj):
     if m.solidify_mode != "EXTRUDE":
         S.warn("Solidify '%s': Complex mode treated as Simple" % m.name)
+    w, least = weights(g, m, obj), m.thickness_vertex_group
+    shell = g.info()[:2] if m.use_rim and m.use_rim_only else None
     g = B.solidify_geo(g, m.thickness, m.offset, m.use_rim, m.use_even_offset, m.use_flip_normals,
-                       m.material_offset_rim)
-    if m.use_rim_only:
-        S.unsupported("Solidify 'Only Rim'")
-    return g
+                       m.material_offset_rim, w and [least + (1 - least) * x for x in w])
+    return _rim_only(g, *shell) if shell else g
+
+
+def _rim_only(g, nv, nf):
+    """Drop the second shell, and those of its vertices the rim does not use."""
+    keep = [*range(nf), *range(2 * nf, len(g.f))]
+    out = Geo([], [g.f[i] for i in keep], [g.m[i] for i in keep], [g.s[i] for i in keep])
+    used = {i for f in out.f for i in f}
+    ids = [i for i in range(len(g.v)) if i < nv or i in used]
+    at = {i: k for k, i in enumerate(ids)}
+    out.v, out.f = [g.v[i] for i in ids], [[at[i] for i in f] for f in out.f]
+    return out
+
+
+def mask(g, m, obj):
+    if m.mode != "VERTEX_GROUP":
+        S.unsupported("Mask by armature")
+    w = weights(g, m, obj, False)
+    if w is None:
+        return g
+    ids = [i for i, x in enumerate(w) if (x > m.threshold) != m.invert_vertex_group]
+    at = {i: k for k, i in enumerate(ids)}
+    keep = [i for i, f in enumerate(g.f) if all(k in at for k in f)]
+    out = Geo([g.v[i] for i in ids], [[at[k] for k in g.f[i]] for i in keep], [g.m[i] for i in keep],
+              [g.s[i] for i in keep], uv=[g.uv[i] for i in keep] if g.uv else None)
+    out.o = [(at[a], at[b]) for a, b in g.order() if a in at and b in at]
+    used = out.edges()
+    out.loose = [k for k in ((min(e), max(e)) for e in out.o) if k not in used]
+    out.e = {(min(at[a], at[b]), max(at[a], at[b])): x for (a, b), x in g.e.items() if a in at and b in at}
+    return out
 
 
 def decimate(g, m, obj):
@@ -196,7 +229,7 @@ def screw(g, m, obj):
     axis = [float(i == AX[m.axis]) for i in range(3)]
     base = Matrix.Identity(4)
     if m.object is not None:
-        base = obj.matrix_world.inverted() @ m.object.matrix_world
+        base = obj._world().inverted() @ m.object._world()
     inv, turns = base.inverted_safe(), max(1, int(m.iterations))
     steps = max(1, int(m.steps)) * turns
     angle, lift = m.angle * turns, m.screw_offset * turns
@@ -258,7 +291,7 @@ def simple_deform(g, m, obj):
     ax, mode = AX[m.deform_axis], m.deform_method
     base = Matrix.Identity(4)
     if m.origin is not None:
-        base = obj.matrix_world.inverted() @ m.origin.matrix_world
+        base = obj._world().inverted() @ m.origin._world()
         g.transform(base.inverted_safe())
     lo, hi = _bounds(g)
     along = (2 if ax < 2 else 0) if mode == "BEND" else ax
@@ -314,24 +347,36 @@ def displace(g, m, obj):
 
 
 def smooth(g, m, obj):
-    bm = B.BMesh()
+    bm, w = B.BMesh(), weights(g, m, obj)
     vs, _ = bm._load(g)
     for _ in range(int(m.iterations)):
+        was = w and [list(v._co._v) for v in vs]
         B.smooth_verts(vs, m.factor / 2, (m.use_x, m.use_y, m.use_z))
+        if w:
+            _blend([v._co._v for v in vs], was, w)
     return bm._geo()
 
 
 def cast(g, m, obj):
-    lens = [math.sqrt(sum(c * c for c in p)) for p in g.v]
-    if m.cast_type == "CUBOID":
-        S.unsupported("Cast to cuboid")
+    if m.object is not None:
+        S.unsupported("Cast around another object")
     use = (m.use_x, m.use_y, m.use_z)
     flat = m.cast_type == "CYLINDER"
-    if flat:
-        lens = [math.hypot(p[0], p[1]) for p in g.v]
-    r = m.size or m.radius or sum(lens) / max(1, len(lens))
+    lens = [math.sqrt(sum(c * c for c in p)) for p in g.v]
+    size, reach = m.radius if m.use_radius_as_size else m.size, m.radius if m.radius > 1e-7 else math.inf
+    if m.cast_type == "CUBOID":
+        box = [size] * 3 if size > 0 else [max(map(abs, b)) for b in zip(*_bounds(g))]
+        for p in g.v:
+            most = max((abs(c) / b for c, b in zip(p, box) if b > 0), default=0.0)
+            if most > 1e-9 and max(map(abs, p)) <= reach:
+                for k in range(3):
+                    if use[k]:
+                        p[k] = p[k] * (1 - m.factor) + p[k] / most * m.factor
+        return g
+    r = size if size > 0 else sum(lens) / max(1, len(lens))
     for p, n in zip(g.v, lens):
-        if n > 1e-9:
+        n = math.hypot(p[0], p[1]) if flat else n
+        if 1e-9 < n <= reach:
             for k in range(2 if flat else 3):
                 if use[k]:
                     p[k] = p[k] * (1 - m.factor) + p[k] / n * r * m.factor
@@ -350,7 +395,7 @@ def edge_split(g, m, obj):
 def curve(g, m, obj):
     if m.object is None:
         return g
-    rel = obj.matrix_world.inverted() @ m.object.matrix_world
+    rel = obj._world().inverted() @ m.object._world()
     pts, cyc, sp = m.object.data._paths()[0]
     path = [p[0] for p in pts]
     if len(path) < 2:
@@ -383,6 +428,49 @@ def curve(g, m, obj):
     return g
 
 
+_whole = True  # whether the modifier being run gets the vertices of the object's own mesh
+
+
+def weights(g, m, obj, may_invert=True):
+    """Weight of every vertex in the modifier's vertex group, or None without one."""
+    group = obj.vertex_groups.get(m.vertex_group) if m.vertex_group else None
+    if group is None:
+        return None
+    if not _whole:
+        S.unsupported("A vertex group on '%s' after a modifier that changes the vertices" % m.name,
+                      "move it up, or apply the ones before it")
+    w = [group._w.get(i, 0.0) for i in range(g.info()[0])]
+    return [1 - x for x in w] if may_invert and m.invert_vertex_group else w
+
+
+def _blend(pts, was, w):
+    """Move points back towards where they were."""
+    for p, q, k in zip(pts, was, w):
+        for c in range(3):
+            p[c] = q[c] + (p[c] - q[c]) * k
+
+
+def run(g, m, obj, whole):
+    global _whole
+    before, _whole = _whole, whole
+    try:
+        w = weights(g, m, obj) if m.type in _WEIGHTED else None
+        was = w and [list(p) for p in g.v]
+        g = D[m.type][0](g, m, obj)
+        if w:
+            _blend(g.v, was, w)
+        elif m.type in _IGNORES_WEIGHTS and m.vertex_group:
+            S.warn("%s modifier '%s': its vertex group is ignored" % (m.type.title(), m.name))
+        return g
+    finally:
+        _whole = before
+
+
+_WEIGHTED = {"DISPLACE", "CAST", "SIMPLE_DEFORM", "CURVE", "SHRINKWRAP"}
+_IGNORES_WEIGHTS = {"WELD", "DECIMATE", "WEIGHTED_NORMAL"}
+KEEPS_VERTS = _WEIGHTED | {"SMOOTH", "WEIGHTED_NORMAL", "TRIANGULATE"}
+
+
 def keep(g, m, obj):
     """Shading-only modifiers."""
     return g
@@ -412,7 +500,8 @@ D = {
     "SOLIDIFY": (solidify, dict(thickness=0.01, offset=-1.0, use_rim=True, use_rim_only=False, use_even_offset=False,
                                 use_flip_normals=False, solidify_mode="EXTRUDE", material_offset=0,
                                 material_offset_rim=0, use_quality_normals=False, thickness_clamp=0.0,
-                                nonmanifold_thickness_mode="", nonmanifold_boundary_mode="", vertex_group="")),
+                                nonmanifold_thickness_mode="", nonmanifold_boundary_mode="", vertex_group="",
+                                thickness_vertex_group=0.0)),
     "DECIMATE": (decimate, dict(decimate_type="COLLAPSE", ratio=1.0, angle_limit=math.radians(5), iterations=0,
                                 use_collapse_triangulate=False, use_symmetry=False, symmetry_axis="X",
                                 use_dissolve_boundaries=False, delimit=None, vertex_group="")),
@@ -433,6 +522,15 @@ D = {
     "CAST": (cast, dict(cast_type="SPHERE", factor=0.5, radius=0.0, size=0.0, use_x=True, use_y=True, use_z=True,
                         use_radius_as_size=True, object=None, vertex_group="")),
     "EDGE_SPLIT": (edge_split, dict(split_angle=math.radians(30), use_edge_angle=True, use_edge_sharp=True)),
+    "MASK": (mask, dict(mode="VERTEX_GROUP", armature=None, vertex_group="", threshold=0.0, use_smooth=False)),
+    "SHRINKWRAP": (shrinkwrap, dict(target=None, auxiliary_target=None, wrap_method="NEAREST_SURFACEPOINT",
+                                    wrap_mode="ON_SURFACE", cull_face="OFF", offset=0.0, project_limit=0.0,
+                                    use_project_x=False, use_project_y=False, use_project_z=False,
+                                    use_positive_direction=True, use_negative_direction=False, use_invert_cull=False,
+                                    subsurf_levels=0, vertex_group="")),
     "CURVE": (curve, dict(object=None, deform_axis="POS_X", vertex_group="")),
-    "WEIGHTED_NORMAL": (keep, dict(weight=50, keep_sharp=False, mode="", thresh=0.01, use_face_influence=False)),
+    "WEIGHTED_NORMAL": (keep, dict(weight=50, keep_sharp=False, mode="", thresh=0.01, use_face_influence=False, vertex_group="")),
 }
+for _, _d in D.values():
+    if "vertex_group" in _d:
+        _d.setdefault("invert_vertex_group", False)

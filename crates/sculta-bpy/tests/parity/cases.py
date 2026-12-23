@@ -635,3 +635,248 @@ taper = curve("Taper", [(0, 1, 0), (1, 0.3, 0), (3, 0.6, 0)], 5)
 horn = curve("Horn", [(0, 0, 0), (1, 1, 1), (3, 0, 2)])
 horn.data.bevel_depth = 0.2
 horn.data.taper_object = taper
+### dissolve_degenerate
+import bpy, bmesh
+def put(i, V, F, dist=1e-3):
+    bm = bmesh.new()
+    vs = [bm.verts.new(v) for v in V]
+    for f in F:
+        bm.faces.new([vs[k] for k in f])
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges[:], dist=dist)
+    me = bpy.data.meshes.new("d%d" % i)
+    bm.to_mesh(me)
+    o = bpy.data.objects.new("d%d" % i, me)
+    o.location.x = 5 * i
+    bpy.context.collection.objects.link(o)
+put(0, [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (1.0005, 1, 0)], [(0, 1, 4, 2, 3)])
+put(1, [(0, 0, 0), (1, 0, 0), (2, 0, 0), (1, 2, 0), (1, -2, 0)], [(0, 1, 2), (0, 2, 3), (1, 0, 4, 2)])
+put(2, [(0, 0, 0), (2, 0, 0), (2, 1, 0), (1, 1, 0), (1, 3, 0), (1, 1, 0), (0, 1, 0)], [(0, 1, 2, 3, 4, 5, 6)])
+put(3, [(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0), (1, 2, 0)], [(0, 1, 2, 3), (0, 3, 4)])
+put(4, [(0, 0, 0), (3, 0, 0), (1, 1e-5, 0), (1, 2, 0)], [(0, 1, 2), (1, 0, 3)])
+put(5, [(0, 0, 0), (2, 0, 0), (2, 2, 0), (1, 0, 0)], [(0, 1, 2), (0, 2, 3)])
+# A tapered tube whose last rings are pinched together, as hulls and tails are often built.
+rings = [(0, 1), (1, .8), (2, 1e-4), (2.0002, 1e-4)]
+V = [(x, r * c, r * s) for x, r in rings for c, s in ((1, 0), (0, 1), (-1, 0), (0, -1))]
+put(6, V, [(4*i+j, 4*i+(j+1) % 4, 4*i+4+(j+1) % 4, 4*i+4+j) for i in range(3) for j in range(4)] + [(3, 2, 1, 0), (12, 13, 14, 15)])
+### bmesh_collapse
+import bpy, bmesh
+for i in range(3):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=2)
+    bmesh.ops.scale(bm, verts=bm.verts, vec=(1, 1.5, 2))
+    if i:
+        es = [e for e in bm.edges if abs(e.verts[0].co.z - e.verts[1].co.z) > 1 and (i == 2 or e.verts[0].co.x * e.verts[0].co.y > 0)]
+    else:
+        es = [e for e in bm.edges if e.verts[0].co.x > 0.5 and e.verts[1].co.x > 0.5]
+    bmesh.ops.collapse(bm, edges=es)
+    me = bpy.data.meshes.new("c%d" % i)
+    bm.to_mesh(me)
+    o = bpy.data.objects.new("c%d" % i, me)
+    o.location.x = 5 * i
+    bpy.context.collection.objects.link(o)
+### ray_casts
+import bpy
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8, radius=1.5, location=(0.3, 0, 1), rotation=(0.3, 0.2, 0))
+ball = bpy.context.object
+ball.scale = (1, 0.7, 2)
+bpy.ops.mesh.primitive_torus_add(location=(3, 0, 0), rotation=(1, 0, 0))
+ring = bpy.context.object
+ring.modifiers.new("S", 'SUBSURF').levels = 1
+bpy.context.view_layer.update()
+dg = bpy.context.evaluated_depsgraph_get()
+pts, faces = [], []
+def mark(*vs):
+    n = len(pts)
+    pts.extend(tuple(v) for v in vs)
+    pts.append((n, 100, 0))
+    pts.append((n, 101, 0))
+    faces.append(tuple(range(n, len(pts))))
+tree = BVHTree.FromObject(ring, dg)
+own = BVHTree.FromPolygons([v.co for v in ball.data.vertices], [p.vertices[:] for p in ball.data.polygons])
+for i in range(40):
+    x = i / 39 * 5 - 1
+    y = ((i * 7) % 13) / 13 - 0.5
+    hit, at, n, face, o, m = bpy.context.scene.ray_cast(dg, (x, y, 9), (0.05, 0.02, -2))
+    if hit:
+        mark(at, n, m.translation)
+    hit, at, n, face = ball.ray_cast((x - 2, y, -7), (0.1, 0, 1))
+    if hit:
+        mark(at, n, (face >= 0, 0, 0))
+    hit, at, n, face = ring.closest_point_on_mesh((x - 1, y, 0.7))
+    mark(at, (hit, n.length, 0))  # on a corner any of its faces may answer
+    hit, at, n, face = ball.closest_point_on_mesh((x, y, 3), distance=2)
+    mark(at, (hit, 0, 0))
+    for t, p in ((tree, Vector((x - 1, y, 2))), (own, Vector((x, y, 2)))):
+        at, n, face, d = t.ray_cast(p, Vector((0.01, 0.02, -1)), 2.5)
+        if at:
+            mark(at, n, (d, 0, 0))
+        at, n, face, d = t.find_nearest(p, 1.4)
+        if at:
+            mark(at, (d, 0, 0))
+        mark((len(t.find_nearest_range(p, 1.4)), 0, 0), (0, 1, 0))
+a = BVHTree.FromPolygons([(0, 0, 0), (4, 0, 0), (0, 4, 0), (4, 4, 0)], [(0, 1, 2), (1, 3, 2)])
+b = BVHTree.FromPolygons([(1, 1, -1), (1, 1, 1), (1.2, 1, 1), (3, 3, -1), (3, 3, 1), (3.2, 3, 1), (9, 9, -1), (9, 9, 1), (9, 8, 1)], [(0, 1, 2), (3, 4, 5), (6, 7, 8)])
+for p in sorted(a.overlap(b)):
+    mark((p[0], p[1], 0), (0, 0, 1))
+me = bpy.data.meshes.new("hits")
+me.from_pydata(pts, [], faces)
+bpy.context.collection.objects.link(bpy.data.objects.new("hits", me))
+### shape_keys
+import bpy
+from mathutils import Matrix
+bpy.ops.mesh.primitive_cube_add(size=2)
+o = bpy.context.object
+o.shape_key_add(name="Basis")
+a = o.shape_key_add(name="Wide", from_mix=False)
+b = o.shape_key_add(name="Tall", from_mix=False)
+for p in a.data:
+    p.co.x *= 2
+for p in b.data:
+    p.co.z += 1 if p.co.z > 0 else 0
+a.value, b.value = 0.5, 7
+b.slider_max = 3
+b.value = 2
+c = o.shape_key_add(name="Mix", from_mix=True)
+c.data[0].co = (-3, -3, -3)
+c.relative_key = b
+c.value = 0.4
+g = o.vertex_groups.new(name="top")
+g.add([i for i, v in enumerate(o.data.vertices) if v.co.z > 0], 0.5, 'REPLACE')
+b.vertex_group = "top"
+o.modifiers.new("S", 'SUBSURF').levels = 1
+n = o.copy()
+n.data = o.data.copy()
+n.location.x = 8
+n.data.shape_keys.key_blocks["Wide"].mute = True
+n.data.transform(Matrix.Scale(1.5, 4), shape_keys=True)
+bpy.context.collection.objects.link(n)
+k = o.copy()
+k.data = o.data.copy()
+k.location.x = 16
+k.shape_key_clear()
+bpy.context.collection.objects.link(k)
+j = o.copy()
+j.data = o.data.copy()
+j.location = (24, 1, 0)
+j.modifiers.clear()
+bpy.context.collection.objects.link(j)
+bpy.ops.mesh.primitive_cylinder_add(vertices=6, location=(24, 5, 0))
+cyl = bpy.context.object
+cyl.vertex_groups.new(name="other").add([0, 1, 2], 1, 'REPLACE')
+cyl.vertex_groups.new(name="top").add([3, 4], 1, 'REPLACE')
+bpy.ops.object.select_all(action='DESELECT')
+cyl.select_set(True)
+j.select_set(True)
+bpy.context.view_layer.objects.active = j
+bpy.ops.object.join()
+j.data.shape_keys.key_blocks["Wide"].value = 1
+j.data.shape_keys.key_blocks["Tall"].value = 1
+j.modifiers.new("M", 'MASK').vertex_group = "top"
+bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+### vertex_groups
+import bpy
+def grid(i, kind, **kw):
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, location=(5 * (i % 6), 5 * (i // 6), 0))
+    o = bpy.context.object
+    for v in o.data.vertices:
+        v.co.z = v.co.x * v.co.y / 2 if kind != 'SOLIDIFY' and i < 10 else v.co.x / 3
+    g = o.vertex_groups.new(name="g")
+    for v in o.data.vertices:
+        if v.co.x > -0.4:
+            g.add([v.index], (v.co.x + 1) / 2, 'REPLACE')
+    g.add([0, 1], 0.3, 'ADD')
+    g.add([24], 0.25, 'SUBTRACT')
+    m = o.modifiers.new("m", kind)
+    m.vertex_group = "g"
+    for k, x in kw.items():
+        setattr(m, k, x)
+    return o
+grid(0, 'DISPLACE', strength=0.5, mid_level=0)
+grid(1, 'DISPLACE', strength=0.5, mid_level=0, invert_vertex_group=True)
+grid(2, 'SMOOTH', factor=0.8, iterations=3)
+grid(3, 'CAST', factor=0.7)
+grid(4, 'SIMPLE_DEFORM', deform_method='TWIST', deform_axis='Y', angle=1.2)
+grid(5, 'SOLIDIFY', thickness=0.3, thickness_vertex_group=0.2)
+grid(6, 'SOLIDIFY', thickness=0.3, use_rim_only=True)
+grid(7, 'MASK', threshold=0.4)
+grid(8, 'MASK', threshold=0.4, invert_vertex_group=True)
+grid(9, 'MASK').modifiers[0].vertex_group = "missing"
+o = grid(10, 'DISPLACE', strength=1)
+o.modifiers[0].vertex_group = "h"  # not there yet, so Blender clears it
+o.vertex_groups.remove(o.vertex_groups["g"])
+o.vertex_groups.new(name="h").add([v.index for v in o.data.vertices if v.co.y > 0], 1, 'REPLACE')
+o.modifiers.new("s", 'SOLIDIFY').thickness = 0.1
+### vertex_group_bevel
+import bpy
+for i, w in enumerate(((1, 1), (1, 0.5), (1, 0.4), None)):
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(4 * i, 0, 0))
+    o = bpy.context.object
+    if w:
+        g = o.vertex_groups.new(name="g")
+        for v in o.data.vertices:
+            if v.co.x < 0 and v.co.y < 0:
+                g.add([v.index], w[v.co.z > 0], 'REPLACE')
+    m = o.modifiers.new("b", 'BEVEL')
+    m.limit_method, m.vertex_group, m.width = 'VGROUP', "g", 0.2
+### shrinkwrap
+import bpy
+bpy.ops.mesh.primitive_uv_sphere_add(segments=16, ring_count=10, radius=1.5, location=(0, 0.3, 0))
+ball = bpy.context.object
+ball.scale = (1, 1, 2)
+sets = [dict(), dict(offset=0.3), dict(offset=0.3, wrap_mode='INSIDE'), dict(offset=0.3, wrap_mode='OUTSIDE'), dict(offset=0.3, wrap_mode='OUTSIDE_SURFACE'),
+        dict(offset=0.3, wrap_mode='ABOVE_SURFACE'), dict(wrap_method='NEAREST_VERTEX', offset=0.3), dict(wrap_method='PROJECT', use_project_z=True, offset=0.1),
+        dict(wrap_method='PROJECT', use_project_z=True, use_negative_direction=True), dict(wrap_method='PROJECT', use_project_z=True, use_negative_direction=True, project_limit=1),
+        dict(wrap_method='PROJECT', use_negative_direction=True), dict(wrap_method='PROJECT', use_project_x=True, use_project_z=True, use_negative_direction=True, offset=-0.2)]
+for i, kw in enumerate(sets):
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=6, y_subdivisions=6, size=4, location=(0.1, 0.05, 3.3 if i % 2 else 0.4), rotation=(0.2, 0.1, 0.3))
+    o = bpy.context.object
+    m = o.modifiers.new("s", 'SHRINKWRAP')
+    m.target = ball
+    if i == 1:
+        o.vertex_groups.new(name="g").add(range(20), 0.6, 'REPLACE')
+        m.vertex_group = "g"
+    for k, x in kw.items():
+        setattr(m, k, x)
+### cast_shapes
+import bpy
+sets = [dict(cast_type='CUBOID'), dict(cast_type='CUBOID', radius=1.7), dict(cast_type='CUBOID', radius=1.7, use_radius_as_size=False, size=1.5), dict(cast_type='CUBOID', use_y=False, factor=0.8),
+        dict(radius=1.3), dict(radius=1.3, use_radius_as_size=False), dict(radius=1.3, use_radius_as_size=False, size=3), dict(size=3), dict(cast_type='CYLINDER', radius=1.2), dict(cast_type='CYLINDER')]
+for i, kw in enumerate(sets):
+    bpy.ops.mesh.primitive_cone_add(vertices=7, radius1=1.4, radius2=0.6, depth=2, location=(5 * i, 0, 0))
+    m = bpy.context.object.modifiers.new("c", 'CAST')
+    for k, x in kw.items():
+        setattr(m, k, x)
+### matrix_edits
+import bpy
+from mathutils import Matrix, Vector
+def world_x(o): o.matrix_world.translation.x += 1
+def item(o): o.matrix_world[0][3] = 9
+def row(o): o.matrix_basis[1] = (0, 1, 0, 4)
+def col(o): o.matrix_world.col[3].x = 4
+def cols(o): o.matrix_world.col[3] = (4, 5, 6, 1)
+def product(o): o.matrix_world @= Matrix.Translation((1, 0, 0))
+def held(o):
+    m = o.matrix_world
+    m.identity()
+    m.translation = (8, 8, 8)
+    m.translation.z += 1
+def copied(o):
+    m = o.matrix_world.copy()
+    m.identity()
+    m.translation.x = 5
+    o.location += m.translation
+def child(o):
+    p = bpy.data.objects.new("P", None)
+    p.location = (1, 1, 1)
+    p.rotation_euler = (0, 0, 1)
+    bpy.context.collection.objects.link(p)
+    o.parent = p
+    bpy.context.view_layer.update()
+    o.matrix_world.translation = (3, 2, 1)
+edits = [lambda o: o.matrix_basis.identity(), lambda o: o.matrix_local.identity(), lambda o: o.matrix_world.invert(), lambda o: o.matrix_world.transpose(),
+         world_x, item, row, col, cols, product, held, copied, child]
+for i, f in enumerate(edits):
+    bpy.ops.mesh.primitive_cone_add(vertices=5, location=(1, 2, 3), rotation=(0.1, 0.2, 0.3), scale=(1, 2, 1))
+    f(bpy.context.object)

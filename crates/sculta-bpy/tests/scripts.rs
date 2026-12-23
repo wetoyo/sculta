@@ -683,3 +683,119 @@ bpy.data.objects.remove(o)
         assert!(text.contains(want), "{want}: {text}");
     }
 }
+
+#[test]
+fn rays_and_nearest_points_search_the_evaluated_mesh() {
+    run(
+        &mut Scene::new(),
+        r#"
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+bpy.ops.mesh.primitive_cube_add(size=2, location=(3, 0, 0))
+o = bpy.context.object
+o.modifiers.new("A", 'ARRAY').count = 2
+bpy.context.view_layer.update()
+dg = bpy.context.evaluated_depsgraph_get()
+s = bpy.context.scene
+
+hit, at, n, face, who, m = s.ray_cast(dg, (5, 0, 9), (0, 0, -1))
+assert hit and who is o and at == Vector((5, 0, 1)) and n == Vector((0, 0, 1)), (at, n)
+assert not s.ray_cast(dg, (5, 0, 9), (0, 0, -1), distance=7)[0]
+assert o.ray_cast((0, 0, 9), (0, 0, -1))[1] == Vector((0, 0, 1))
+assert o.ray_cast((0, 9, 9), (0, 0, -1)) == (False, Vector(), Vector(), -1)
+
+tree = BVHTree.FromObject(o, dg)
+assert tree.find_nearest((0, 0, 4))[3] == 3
+assert tree.ray_cast((0, 0, 4), (0, 0, 1)) == (None, None, None, None)
+assert BVHTree.FromPolygons([], []).find_nearest((0, 0, 0)) == (None, None, None, None)
+
+# Moves are seen after the next update, as in Blender.
+o.location.x = 100
+bpy.context.view_layer.update()
+assert not s.ray_cast(dg, (5, 0, 9), (0, 0, -1))[0]
+"#,
+    );
+}
+
+#[test]
+fn shape_keys_shape_the_part_and_guard_its_modifiers() {
+    let mut sc = Scene::new();
+    run(
+        &mut sc,
+        r#"
+bpy.ops.mesh.primitive_cube_add(size=2)
+o = bpy.context.object
+o.shape_key_add(name="Basis")
+k = o.shape_key_add(name="Long")
+for p in k.data:
+    p.co.x *= 2
+k.value = 0.5
+"#,
+    );
+    assert!((volume(&sc, "Cube") - 12.0).abs() < 1e-9);
+
+    // Keys stay live between calls.
+    run(
+        &mut sc,
+        "bpy.data.objects['Cube'].data.shape_keys.key_blocks['Long'].value = 1",
+    );
+    assert!((volume(&sc, "Cube") - 16.0).abs() < 1e-9);
+    let err = try_run(
+        &mut sc,
+        "o = bpy.data.objects['Cube']\nbpy.context.view_layer.objects.active = o\no.modifiers.new('S', 'SUBSURF')\nbpy.ops.object.modifier_apply(modifier='S')",
+    )
+    .unwrap_err();
+    assert!(err.contains("shape keys"), "{err}");
+}
+
+#[test]
+fn vertex_weights_drive_modifiers_until_the_vertices_change() {
+    let mut sc = Scene::new();
+    let make = r#"
+import bmesh
+bpy.ops.mesh.primitive_cube_add(size=2)
+o = bpy.context.object
+g = o.vertex_groups.new(name="top")
+g.add([v.index for v in o.data.vertices if v.co.z > 0], 0.5, 'REPLACE')
+bm = bmesh.new()
+bm.from_mesh(o.data)
+"#;
+    let text = run(
+        &mut sc,
+        &format!(
+            "{make}bmesh.ops.translate(bm, verts=bm.verts, vec=(0, 0, 1))
+bm.to_mesh(o.data)
+assert g.weight(7) == 0.5
+m = o.modifiers.new('D', 'DISPLACE')
+m.direction, m.mid_level, m.vertex_group = 'Z', 0, 'top'
+"
+        ),
+    );
+    assert!(!text.contains("dropped"), "{text}");
+    assert!((volume(&sc, "Cube") - 10.0).abs() < 1e-9);
+
+    let text = run(
+        &mut Scene::new(),
+        &format!(
+            "{make}bmesh.ops.subdivide_edges(bm, edges=bm.edges, cuts=1, use_grid_fill=True)
+bm.to_mesh(o.data)
+assert not any(len(v.groups) for v in o.data.vertices)
+"
+        ),
+    );
+    assert!(text.contains("dropped"), "{text}");
+}
+
+#[test]
+fn editing_a_matrix_in_place_moves_the_object() {
+    let mut sc = Scene::new();
+    run(
+        &mut sc,
+        r#"
+bpy.ops.mesh.primitive_cube_add(size=2, location=(5, 0, 0))
+bpy.context.object.matrix_world.translation.x += 1
+"#,
+    );
+    let inv = sc.get_invariants("Cube").unwrap();
+    assert!((inv.bbox_max[0] - 7.0).abs() < 1e-9);
+}

@@ -8,6 +8,7 @@
 
 mod geometry;
 mod process;
+mod search;
 mod store;
 mod wire;
 

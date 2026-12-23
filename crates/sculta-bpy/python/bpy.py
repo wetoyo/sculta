@@ -11,6 +11,7 @@ from array import array
 
 import _sculta as S
 import _sculta_modifiers as M
+import _sculta_search as _search
 import bmesh as B
 from bmesh import Geo
 from mathutils import Color, Euler, Matrix, Quaternion, Vector, linear_to_srgb
@@ -69,6 +70,8 @@ class Record(Loose):
 
 
 class ToolSettings(Record):
+    vertex_group_weight = 1.0
+
     @property
     def mesh_select_mode(self):
         return [context._selmode == t for t in ("VERT", "EDGE", "FACE")]
@@ -334,11 +337,195 @@ class MeshVertex:
 
     co = property(operator.attrgetter("_co"), lambda s, v: s._co._set(v))
     undeformed_co = co
-    groups = ()
+
+    @property
+    def groups(self):
+        return Named(_Weight(g, k, self.index) for k, g in enumerate(self._mesh._groups) if self.index in g._w)
 
     @property
     def normal(self):
         return Vector(self._mesh._geo().vert_normals()[self.index])
+
+
+class _Weight:
+    """MeshVertex.groups[i]"""
+    __slots__ = ("_g", "group", "_i")
+
+    def __init__(self, g, k, i):
+        self._g, self.group, self._i = g, k, i
+
+    weight = property(lambda s: s._g._w[s._i], lambda s, w: s._g.add([s._i], w, "REPLACE"))
+
+
+class VertexGroup:
+    lock_weight = False
+
+    def __init__(self, name):
+        self._own, self._name, self._w = None, name, {}  # vertex index -> weight
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, val):
+        self._name = _free_name(val, [g._name for g in self._own if g is not self])
+
+    index = property(lambda s: next(i for i, g in enumerate(s._own) if g is s))
+
+    def add(self, index, weight, type="REPLACE"):
+        have, n = self._w, self._own._mesh._count()
+        for i in index:
+            i = int(i)
+            if not 0 <= i < n or type == "SUBTRACT" and i not in have:
+                continue
+            w = have.get(i, 0.0) + weight if type == "ADD" else have[i] - weight if type == "SUBTRACT" else weight
+            have[i] = min(1.0, max(0.0, float(w)))
+            if type == "SUBTRACT" and w <= 0:
+                del have[i]
+
+    def remove(self, index):
+        for i in index:
+            self._w.pop(int(i), None)
+
+    def weight(self, index):
+        if index not in self._w:
+            raise RuntimeError("Error: Vertex not in group")
+        return self._w[index]
+
+
+class _VGroups(Named):
+    """Object.vertex_groups, kept with the mesh."""
+    active_index, _mesh = 0, None
+
+    @property
+    def active(self):
+        return self[min(self.active_index, len(self) - 1)] if self else None
+
+    @active.setter
+    def active(self, g):
+        self.active_index = g.index
+
+    def new(self, name="Group"):
+        if self._mesh is None:
+            raise RuntimeError("Error: only a mesh can have vertex groups")
+        g = VertexGroup(_free_name(name, self.keys()))
+        g._own, self.active_index = self, len(self)
+        self.append(g)
+        return g
+
+    def remove(self, g):
+        self[:] = [x for x in self if x is not g]
+        self.active_index = max(0, min(self.active_index, len(self) - 1))
+
+    def _take(self, others):
+        """Copy of another mesh's groups."""
+        self.clear()
+        for g in others:
+            self.new(g._name)._w = dict(g._w)
+
+
+def _free_name(name, used):
+    base, i = name, 1
+    while name in used:
+        name, i = "%s.%03d" % (base, i), i + 1
+    return name
+
+
+class _KeyPoint:
+    __slots__ = ("_co",)
+
+    def __init__(self, p):
+        self._co = Vector(p)
+
+    co = property(operator.attrgetter("_co"), lambda s, v: s._co._set(v))
+
+
+class ShapeKey(Strict):
+    def __init__(self, own, name, pts):
+        self._init(_own=own, _name=name, _pts=pts, _data=None, _value=1.0, slider_min=0.0, slider_max=1.0, mute=False,
+                   relative_key=None, vertex_group="", interpolation="KEY_LINEAR", lock_shape=False)
+
+    @property
+    def name(self):
+        return self._name
+
+    @name.setter
+    def name(self, val):
+        self._name = _free_name(val, [k._name for k in self._own.key_blocks if k is not self])
+
+    @property
+    def value(self):
+        return self._value
+
+    @value.setter
+    def value(self, v):
+        self._value = min(self.slider_max, max(self.slider_min, float(v)))
+
+    @property
+    def data(self):
+        if self._data is None:
+            self._data = Named(map(_KeyPoint, self._pts))
+        return self._data
+
+    points = data
+
+    keyframe_insert = ID.keyframe_insert
+
+    def _co(self):
+        return self._pts if self._data is None else [p._co._v for p in self._data]
+
+
+class ShapeKeys(ID):
+    """Mesh.shape_keys"""
+
+    def __init__(self, mesh):
+        super().__init__("Key")
+        self._init(user=mesh, key_blocks=Named(), use_relative=True, eval_time=0.0)
+
+    reference_key = property(lambda s: s.key_blocks[0] if s.key_blocks else None)
+
+    def _add(self, name, pts):
+        k = ShapeKey(self, _free_name(name, self.key_blocks.keys()), [list(p) for p in pts])
+        self.key_blocks.append(k)
+        k.relative_key = self.key_blocks[0]
+        return k
+
+    def _mix(self, only=None):
+        """Points of the mesh with the keys applied, or of one key at full strength."""
+        blocks = self.key_blocks
+        if only is not None:
+            return blocks[only]._co()
+        out = [list(p) for p in blocks[0]._co()]
+        for k in blocks[1:]:
+            if k.mute or not k._value or k.relative_key is k:
+                continue
+            group = self.user._groups.get(k.vertex_group) if k.vertex_group else None
+            for i, (p, a, b) in enumerate(zip(out, k._co(), k.relative_key._co())):
+                w = k._value if group is None else k._value * group._w.get(i, 0.0)
+                p[0] += (a[0] - b[0]) * w
+                p[1] += (a[1] - b[1]) * w
+                p[2] += (a[2] - b[2]) * w
+        return out
+
+    def _bake(self, m):
+        for k in self.key_blocks:
+            k._pts, k._data = [(m @ Vector(p))._v for p in k._co()], None
+
+    def _copy(self, mesh):
+        new = ShapeKeys(mesh)
+        for k in self.key_blocks:
+            new._add(k._name, k._co())
+        return new._like(self)
+
+    def _like(self, other):
+        """Take over the settings of keys with the same names."""
+        for k in other.key_blocks:
+            n = self.key_blocks[k._name]
+            for f in ("_value", "slider_min", "slider_max", "mute", "vertex_group"):
+                n.__dict__[f] = k.__dict__[f]
+            n.relative_key = self.key_blocks[k.relative_key._name]
+        return self
 
 
 def _edge_data(x):
@@ -497,7 +684,9 @@ class Mesh(ID):
 
     def __init__(self, name):
         super().__init__(name)
-        self._init(_edit=None, _lazy=None, _unwrap=False, _angle=None, _mats=_Materials(), auto_texspace=True)
+        self._init(_edit=None, _lazy=None, _unwrap=False, _angle=None, _mats=_Materials(), auto_texspace=True,
+                   _groups=_VGroups(), shape_keys=None)
+        self._groups._mesh = self
         self._set_geo(Geo())
 
     def _need(self):
@@ -529,7 +718,6 @@ class Mesh(ID):
     uv_layers, attributes, materials = _view("_uvs"), _view("_attrs"), _view("_mats")
     color_attributes = vertex_colors = attributes
     del _view, _elems
-    shape_keys = None
     is_editmode = property(lambda s: s._edit is not None)
 
     # Blender < 4.1
@@ -546,9 +734,20 @@ class Mesh(ID):
                 k += 1
         return out
 
-    def _set_geo(self, g, picked=None):
+    def _count(self):
+        """Number of vertices."""
+        self._need()
+        return self._g.info()[0]
+
+    def _set_geo(self, g, picked=None, same=True):
         """Keep `g`; vertex, edge and polygon objects are made when a script first looks at them.
-        `picked` holds their selection by slot: a list, or one value for all. Without it all are selected."""
+        `picked` holds their selection by slot: a list, or one value for all. Without it all are selected.
+        Vertex weights and shape keys go by vertex number, so they stay only if `same` and none came or went."""
+        if (self.shape_keys or any(x._w for x in self._groups)) and not (same and g.info()[0] == self._count()):
+            S.warn("the vertices of '%s' changed, so its vertex weights and shape keys were dropped" % self.name)
+            self.shape_keys = None
+            for x in self._groups:
+                x._w = {}
         self._lazy, self._rewired = None, False
         stored = g._r or (g.v and g.ref())
         g = Geo.of(stored) if stored else g.copy()
@@ -659,7 +858,15 @@ class Mesh(ID):
             self._set_geo(g)
         return len(g.f) != n
 
+    def _bake(self, m):
+        """Move the vertices and shape keys, turning faces over if `m` mirrors."""
+        self._set_geo(self._geo().transform(m))
+        if self.shape_keys:
+            self.shape_keys._bake(m)
+
     def transform(self, m, shape_keys=False):
+        if shape_keys and self.shape_keys:
+            self.shape_keys._bake(m.to_4x4())
         if self._v is None and not self._uvs:
             self._need()
             g = self._g._do(B._TRANSFORM, B._place(m.to_4x4()._m), True) if self._g._r else None
@@ -704,6 +911,8 @@ class Mesh(ID):
         m = data.meshes.new(self.name)
         m._set_geo(self._geo())
         m._mats, m._angle, m._unwrap = _Materials(self._mats), self._angle, self._unwrap
+        m._groups._take(self._groups)
+        m.shape_keys = self.shape_keys and self.shape_keys._copy(m)
         return m
 
 
@@ -1424,7 +1633,7 @@ class Modifier(Strict):
         if kind not in M.D:
             S.unsupported("%s modifier" % kind.replace("_", " ").title())
         import copy
-        self._init(name=name, type=kind, show_viewport=True, show_render=True, show_in_editmode=True, show_expanded=True,
+        self._init(_obj=None, name=name, type=kind, show_viewport=True, show_render=True, show_in_editmode=True, show_expanded=True,
                    show_on_cage=False, use_pin_to_last=False, **copy.deepcopy(M.D[kind][1]))
 
     def __repr__(self):
@@ -1436,6 +1645,8 @@ class Modifier(Strict):
             v = list(v)
         elif cur is not None and isinstance(cur, (int, float)) and not isinstance(cur, bool) and hasattr(v, "__len__"):
             raise TypeError("%s.%s expected a number" % (self.type, k))
+        elif k == "vertex_group" and self._obj is not None and v not in self._obj.vertex_groups:
+            v = ""  # Blender clears a name the object does not have
         super().__setattr__(k, v)
 
 
@@ -1447,6 +1658,7 @@ class _Modifiers(Named):
         base, i = m.name, 1
         while m.name in self:
             m.name, i = "%s.%03d" % (base, i), i + 1
+        m._obj = self._obj
         self.append(m)
         return m
 
@@ -1503,13 +1715,14 @@ class Object(ID):
     def __init__(self, name, object_data=None):
         super().__init__(name)
         mods = _Modifiers()
+        mods._obj = self
         self._init(_data=object_data, _loc=Vector(), _rot=Euler(), _quat=Quaternion(), _aa=[0.0, 0.0, 1.0, 0.0],
                    _scl=Vector((1, 1, 1)), _dloc=Vector(), _mode="XYZ", _parent=None,
                    matrix_parent_inverse=Matrix.Identity(4), modifiers=mods, constraints=_Constraints(), _sel=False,
                    hide_render=False, hide_viewport=False, _hide=False, display_type="TEXTURED", empty_display_type="",
                    empty_display_size=1.0, show_name=False, show_wire=False, show_in_front=False, color=[1, 1, 1, 1],
                    pass_index=0, hide_select=False, mode="OBJECT", parent_type="OBJECT", active_material_index=0,
-                   instance_type="NONE", _icoll=None, vertex_groups=_VGroups(), lock_location=[False] * 3,
+                   instance_type="NONE", _icoll=None, active_shape_key_index=0, show_only_shape_key=False, lock_location=[False] * 3,
                    lock_rotation=[False] * 3, lock_scale=[False] * 3, cycles=Loose(), show_bounds=False, rigid_body=None,
                    track_axis="", visible_shadow=True, visible_camera=True, show_all_edges=False, up_axis="",
                    is_shadow_catcher=False, use_auto_smooth=False, display=Loose(), show_transparent=False,
@@ -1522,6 +1735,8 @@ class Object(ID):
     @data.setter
     def data(self, d):
         self._data = d
+
+    vertex_groups = property(lambda s: s._data._groups if isinstance(s._data, Mesh) else _VGroups())
 
     @property
     def type(self):
@@ -1562,16 +1777,27 @@ class Object(ID):
 
     @property
     def matrix_basis(self):
+        return self._basis()._tell(self._put_basis)
+
+    def _basis(self):
         return Matrix.LocRotScale(self._loc + self._dloc, self._rot3(), self._scl)
 
     @matrix_basis.setter
     def matrix_basis(self, m):
+        self._put_basis(m)
+
+    def _put_basis(self, m):
         self._loc[:], self._scl[:] = m.translation - self._dloc, m.to_scale()
-        self._set_rot(m.normalized().to_3x3())
+        r = m.normalized().to_3x3()
+        x, y, z = r.col
+        if max(abs(x.dot(y)), abs(y.dot(z)), abs(z.dot(x))) > 1e-6:
+            r = r.to_quaternion().to_matrix()  # a skewed matrix has no exact rotation; this is Blender's pick
+        self._set_rot(r)
 
     @property
     def matrix_local(self):
-        return self.matrix_parent_inverse @ self.matrix_basis if self._parent else self.matrix_basis
+        m = self.matrix_parent_inverse @ self._basis() if self._parent else self._basis()
+        return m._tell(lambda m: setattr(self, "matrix_local", m))
 
     @matrix_local.setter
     def matrix_local(self, m):
@@ -1579,12 +1805,15 @@ class Object(ID):
 
     @property
     def matrix_world(self):
-        m = self.matrix_basis
+        return self._world()._tell(lambda m: setattr(self, "matrix_world", m))
+
+    def _world(self):
+        m = self._basis()
         if self._parent is not None:
-            m = self._parent.matrix_world @ self.matrix_parent_inverse @ m
+            m = self._parent._world() @ self.matrix_parent_inverse @ m
         for c in self.constraints:
             if c.type in ("TRACK_TO", "DAMPED_TRACK", "LOCKED_TRACK") and c.target is not None and not c.mute:
-                d = c.target.matrix_world.translation - m.translation
+                d = c.target._world().translation - m.translation
                 if d.length > 1e-9:
                     up = c.up_axis if c.up_axis[-1] != c.track_axis[-1] else ("UP_Y" if c.track_axis[-1] != "Y" else "UP_Z")
                     m = Matrix.LocRotScale(m.translation, d.to_track_quat(c.track_axis, up), m.to_scale())
@@ -1594,7 +1823,7 @@ class Object(ID):
     def matrix_world(self, m):
         m = m.to_4x4()
         if self._parent is not None:
-            m = (self._parent.matrix_world @ self.matrix_parent_inverse).inverted_safe() @ m
+            m = (self._parent._world() @ self.matrix_parent_inverse).inverted_safe() @ m
         self.matrix_basis = m
 
     @property
@@ -1664,8 +1893,20 @@ class Object(ID):
             return (d._edit._geo() if d._edit else d._geo())
         return d._build() if isinstance(d, Curve) else Geo()
 
-    def _evaluated_geo(self):
+    def _keyed_geo(self):
+        """The mesh in the shape its keys give it."""
         g = self._base_geo()
+        keys = getattr(self._data, "shape_keys", None)
+        if not keys or self._data._edit:
+            return g
+        pts = keys._mix(min(self.active_shape_key_index, len(keys.key_blocks) - 1) if self.show_only_shape_key else None)
+        moved = g.with_points(array("d", itertools.chain.from_iterable(pts))) if g._r else None
+        if moved is None:
+            moved, g.v = g, [list(p) for p in pts]
+        return moved
+
+    def _evaluated_geo(self):
+        g, whole = self._keyed_geo(), True
         busy = _evaluating
         if self in busy:
             raise RuntimeError("modifier loop: '%s' depends on itself" % self.name)
@@ -1673,7 +1914,8 @@ class Object(ID):
         try:
             for m in self.modifiers:
                 if m.show_viewport:
-                    g = _run_modifier(g, m, self)
+                    g = _run_modifier(g, m, self, whole)
+                    whole = whole and m.type in M.KEEPS_VERTS
         finally:
             busy.pop()
         return g
@@ -1700,7 +1942,7 @@ class Object(ID):
     @property
     def dimensions(self):
         lo, hi = M._bounds(self._evaluated_geo())
-        return Vector([(b - a) * abs(s) for a, b, s in zip(lo, hi, self.matrix_world.to_scale())])
+        return Vector([(b - a) * abs(s) for a, b, s in zip(lo, hi, self._world().to_scale())])
 
     @dimensions.setter
     def dimensions(self, d):
@@ -1709,10 +1951,7 @@ class Object(ID):
             if hi[i] - lo[i] > 1e-12:
                 self._scl[i] = d[i] / (hi[i] - lo[i])
 
-    def ray_cast(self, *a, **k):
-        S.unsupported("Object.ray_cast")
-
-    closest_point_on_mesh = ray_cast
+    ray_cast, closest_point_on_mesh = _search.object_ray, _search.object_nearest
 
     @property
     def users_collection(self):
@@ -1725,15 +1964,40 @@ class Object(ID):
             o.__dict__[k] = copy.copy(self.__dict__[k])
         mods, cons = _Modifiers(), _Constraints()
         mods += [copy.copy(m) for m in self.modifiers]
+        mods._obj = o
         cons += [copy.copy(c) for c in self.constraints]
         for m in mods:
-            m.__dict__.update({k: list(v) for k, v in m.__dict__.items() if isinstance(v, list)})
+            m.__dict__.update({k: list(v) for k, v in m.__dict__.items() if isinstance(v, list)}, _obj=o)
         o.__dict__.update(modifiers=mods, constraints=cons, mode="OBJECT", _sel=False)
         data.objects._add(o)
         return o
 
-    def shape_key_add(self, *a, **k):
-        S.unsupported("Shape keys", "edit the vertices directly")
+    def shape_key_add(self, name="Key", from_mix=True):
+        d = self._data
+        if not isinstance(d, Mesh):
+            S.unsupported("Shape keys on a %s object" % self.type)
+        first = d.shape_keys is None
+        if first:
+            d.shape_keys = ShapeKeys(d)
+        return d.shape_keys._add(name, d._geo().peek(True).v if first
+                                 else d.shape_keys._mix(None if from_mix else 0))
+
+    def shape_key_remove(self, key):
+        blocks = self._data.shape_keys.key_blocks
+        blocks[:] = [k for k in blocks if k is not key]
+        for k in blocks:
+            if k.relative_key is key:
+                k.relative_key = blocks[0]
+        if not blocks:
+            self._data.shape_keys = None
+
+    def shape_key_clear(self):
+        self._data.shape_keys = None
+
+    @property
+    def active_shape_key(self):
+        keys = getattr(self._data, "shape_keys", None)
+        return keys.key_blocks[min(self.active_shape_key_index, len(keys.key_blocks) - 1)] if keys else None
 
     def shade_smooth(self):
         self._data.shade_smooth()
@@ -1765,26 +2029,19 @@ def _mesh_from(obj, evaluated=True):
     m._set_geo(obj._evaluated_geo() if evaluated else obj._base_geo())
     m._mats = _Materials(obj.data.materials)
     m._angle, m._unwrap = getattr(obj.data, "_angle", None), getattr(obj.data, "_unwrap", False)
+    if isinstance(obj.data, Mesh) and all(x.type in M.KEEPS_VERTS for x in obj.modifiers):
+        m._groups._take(obj.data._groups)
     return m
 
 
-def _run_modifier(g, m, obj):
+def _run_modifier(g, m, obj, whole=True):
+    """`whole` means `g` still has the vertices of the object's mesh, so weights apply."""
     try:
-        return M.D[m.type][0](g, m, obj)
+        return M.run(g, m, obj, whole)
     except S.Unsupported:
         raise
     except RuntimeError as e:
         raise RuntimeError("%s modifier '%s' on '%s': %s" % (m.type.title(), m.name, obj.name, e)) from None
-
-
-class _VGroups(Named):
-    active = property(lambda s: s[-1] if s else None)
-
-    def new(self, name="Group"):
-        S.warn("vertex groups are ignored")
-        g = _pytypes.SimpleNamespace(name=name, index=len(self), add=_ignore, remove=_ignore)
-        self.append(g)
-        return g
 
 
 def _ignore(*a, **k):
@@ -1882,6 +2139,12 @@ class Scene(ID):
     def frame_set(self, frame, **k):
         self.frame_current = frame
 
+    def ray_cast(self, depsgraph, origin, direction, distance=_search.FAR):
+        def placed():
+            for o, _, at in _placed(_exportable(False)):
+                yield o, o._world() if at is None else at @ o._world()
+        return _search.scene_ray(placed, origin, direction, distance)
+
     def cursor_location(self):
         return self.cursor.location
 
@@ -1941,7 +2204,7 @@ class _ViewLayer(Record):
             self.__dict__[k] = v
 
     def update(self):
-        pass
+        _search.stale()
 
 
 class _Instance:
@@ -2007,6 +2270,7 @@ class Context:
     editable_objects = visible_objects
 
     def evaluated_depsgraph_get(self):
+        _search.stale()
         return _Depsgraph()
 
     @contextlib.contextmanager
@@ -2194,7 +2458,7 @@ def _object_data_add(ctx, obdata, operator=None, name=None):
 
 
 def _world_to_camera_view(scene, obj, coord):
-    c = obj.matrix_world.normalized().inverted() @ Vector(coord)
+    c = obj._world().normalized().inverted() @ Vector(coord)
     w, h = scene.render.resolution_x, scene.render.resolution_y
     half = obj.data.ortho_scale / 2 if obj.data.type == "ORTHO" else -c.z * obj.data.sensor_width / 2 / obj.data.lens
     big = max(w, h)
@@ -2229,22 +2493,32 @@ def _hidden_collections():
     return out - shown
 
 
-def _exportable():
+def _exportable(final=True):
     hid = _hidden_collections()
     for o in context.scene.objects:
-        if o.hide_render or o.hide_viewport or o._hide or id(o) in hid or o.display_type in ("WIRE", "BOUNDS"):
+        if final and o.hide_render or o.hide_viewport or o._hide or id(o) in hid or o.display_type in ("WIRE", "BOUNDS"):
             continue
         yield o
+
+
+def _placed(objects):
+    """(object, name, extra placement or None), with collection instances taken apart."""
+    for o in objects:
+        if o.type == "EMPTY" and o._icoll is not None:
+            for c in o._icoll.all_objects:
+                yield c, "%s.%s" % (o.name, c.name), o._world() @ Matrix.Translation(-o._icoll.instance_offset)
+        else:
+            yield o, o.name, None
 
 
 def _payload(objects, final=False):
     """Wire form of the given objects, world space, modifiers applied."""
     out, bare = [], []
 
-    def emit(name, o, extra=None):
+    def emit(o, name, extra):
         d = o._data
         if final and isinstance(d, Mesh) and d._lazy == name and not o.modifiers and extra is None \
-                and o.matrix_world == Matrix.Identity(4):
+                and o._world() == Matrix.Identity(4):
             out.append({"name": name, "keep": True})
             return
         if not isinstance(d, (Mesh, Curve)):
@@ -2255,7 +2529,7 @@ def _payload(objects, final=False):
             if points:
                 bare.append(name)
             return
-        mw = extra @ o.matrix_world if extra is not None else o.matrix_world
+        mw = extra @ o._world() if extra is not None else o._world()
         g.transform(mw)
         mats = [m._kernel() if m else dict(DEFAULT_MAT) for m in d.materials]
         out.append({"name": name, "mats": mats, "origin": list(mw.translation),
@@ -2267,12 +2541,8 @@ def _payload(objects, final=False):
         else:
             out[-1].update(mesh={"v": [c for p in g.v for c in p], "f": g.f, "m": g.m},
                            smooth=g.s if any(g.s) else [], uv=g.uv or [])
-    for o in objects:
-        if o.type == "EMPTY" and o._icoll is not None:
-            for c in o._icoll.all_objects:
-                emit("%s.%s" % (o.name, c.name), c, o.matrix_world @ Matrix.Translation(-o._icoll.instance_offset))
-        else:
-            emit(o.name, o)
+    for placed in _placed(objects):
+        emit(*placed)
     if bare and final:
         S.warn("no faces, so not in the scene: " + ", ".join(bare))
     return out

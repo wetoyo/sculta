@@ -33,9 +33,12 @@ A set of 13 props made of about 2,200 small objects takes about 1.6 s and 65 MB.
 | Area | Features |
 |---|---|
 | Primitives | plane, cube, circle, UV and ico sphere, cylinder, cone, torus, grid |
-| Modifiers | Array, Bevel, Boolean, Cast, Curve, Decimate, Displace, Edge Split, Mirror, Remesh, Screw, Simple Deform, Smooth, Solidify, Subdivision, Triangulate, Weighted Normal, Weld |
+| Modifiers | Array, Bevel, Boolean, Cast, Curve, Decimate, Displace, Edge Split, Mask, Mirror, Remesh, Screw, Shrinkwrap, Simple Deform, Smooth, Solidify, Subdivision, Triangulate, Weighted Normal, Weld |
 | Edit mode | `bpy.ops.mesh` select, extrude, inset, bevel, subdivide, bridge, fill, spin, bisect, merge, dissolve, separate |
 | `bmesh` | `bmesh.new`, `from_edit_mesh`, `bmesh.ops` |
+| Vertex groups | weights, and the modifiers that use them |
+| Shape keys | values, mixes and relative keys |
+| Searches | `mathutils.bvhtree`, `ray_cast`, `closest_point_on_mesh` |
 | Curves and text | Bezier, NURBS and poly curves with bevel, extrude and taper; text with a built-in font |
 | Materials | Principled BSDF and Emission values |
 | Files | import and export glTF, OBJ, STL, PLY and USD; import FBX; `render.render` to PNG from the scene camera |
@@ -46,15 +49,15 @@ These stop the script with an error naming the feature, and the scene is left un
 
 | Area | Missing |
 |---|---|
-| Modifiers | Geometry Nodes, Skin, Wireframe, Shrinkwrap, Lattice, Armature, Hook, Warp, Wave, Mask, Multires, Ocean, Laplacian and Corrective Smooth, Mesh and Surface Deform, physics, particles, and any other not listed above |
-| Modifier options | Bevel limited by vertex group, Solidify Only Rim, Decimate Un-Subdivide, Cast to cuboid |
+| Modifiers | Geometry Nodes, Skin, Wireframe, Lattice, Armature, Hook, Warp, Wave, Multires, Ocean, Laplacian and Corrective Smooth, Mesh and Surface Deform, physics, particles, and any other not listed above |
+| Modifier options | Decimate Un-Subdivide, Shrinkwrap Target Normal Project, a vertex group after a modifier that changes the vertices |
 | Objects | monkey, metaballs, NURBS surfaces, armatures, lattices, hair, volumes, grease pencil |
 | Modes | sculpt, pose and paint; Edit Mode on curves and text |
 | Edit mode | loop cut, knife, rip, grid fill, wireframe, edge ring and edge loop select, edge slide, shear, bend, bevel on an open mesh |
-| `bmesh.ops` | `create_monkey`, `grid_fill`, `subdivide_edgering`, `unsubdivide`, `wireframe`, `collapse`, `rotate_edges`, `dissolve_degenerate`, `connect_vert_pair` |
+| `bmesh.ops` | `create_monkey`, `grid_fill`, `subdivide_edgering`, `unsubdivide`, `wireframe`, `rotate_edges`, `connect_vert_pair` |
 | Curves | flat filled shapes with holes, `offset`, `bevel_factor_start`, `bevel_factor_end`, custom bevel profiles |
-| Data | shape keys, drivers, node groups |
-| Python modules | `mathutils.bvhtree`, `gpu`, and ray casts |
+| Data | drivers, node groups |
+| Python modules | `gpu` |
 | Files | opening `.blend`, exporting FBX and binary USD |
 | Rendering | animations |
 
@@ -63,7 +66,7 @@ These run, with a warning, but the result differs from Blender.
 | Feature | Result |
 |---|---|
 | Textures | One color per material |
-| Vertex groups | Ignored |
+| Vertex groups and shape keys | Dropped when an edit adds or removes vertices |
 | Constraints | Only Track To, Damped Track and Locked Track work |
 | Animation | The pose at the end of the script is kept |
 | Procedural displacement | Similar noise, not the same shape |

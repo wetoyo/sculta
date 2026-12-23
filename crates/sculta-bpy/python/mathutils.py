@@ -518,6 +518,58 @@ class _Row(Vector):
     __copy__ = copy
 
 
+class _Live(list):
+    """Numbers that belong to something else, which is told when they change."""
+    __slots__ = ("_changed",)
+
+    def __init__(self, vals, changed):
+        list.__init__(self, vals)
+        self._changed = changed
+
+    def __setitem__(self, k, val):
+        list.__setitem__(self, k, val)
+        self._changed()
+
+
+class _LiveRows(_Live):
+    __slots__ = ()
+
+    def __init__(self, rows, changed):
+        _Live.__init__(self, [_Live(r, changed) for r in rows], changed)
+
+    def __setitem__(self, k, val):
+        list.__setitem__(self, k, [_Live(r, self._changed) for r in val] if isinstance(k, slice)
+                         else _Live(val, self._changed))
+        self._changed()
+
+
+def _live_vector(vals, put):
+    """Vector that hands its values to `put` whenever they change."""
+    v = _new(Vector)
+    v._v = _Live(vals, lambda: put(v._v))
+    return v
+
+
+class _Cols:
+    """Matrix.col"""
+    __slots__ = ("_of",)
+
+    def __init__(self, m):
+        self._of = m
+
+    def __len__(self):
+        return len(self._of._m[0])
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[k] for k in range(len(self))[i]]
+        return _live_vector([r[i] for r in self._of._m], lambda vals: self.__setitem__(i, vals))
+
+    def __setitem__(self, i, vals):
+        for r, x in zip(self._of._m, _nums(vals)):
+            r[i] = x
+
+
 class Matrix:
     __slots__ = ("_m",)
 
@@ -610,11 +662,16 @@ class Matrix:
         return self
 
     row = property(lambda s: list(s))
-    col = property(lambda s: [Vector(c) for c in zip(*s._m)])
+    col = property(_Cols)
+
+    def _tell(self, changed):
+        """Call `changed` with this matrix after every edit to it."""
+        self._m = _LiveRows(self._m, lambda: changed(self))
+        return self
 
     @property
     def translation(self):
-        return Vector([r[3] for r in self._m[:3]])
+        return _live_vector([r[3] for r in self._m[:3]], lambda v: setattr(self, "translation", v))
 
     @translation.setter
     def translation(self, v):
@@ -657,7 +714,7 @@ class Matrix:
         return Matrix(list(zip(*self._m)))
 
     def transpose(self):
-        self._m = self.transposed()._m
+        self._m[:] = self.transposed()._m
 
     def determinant(self):
         m, det = [r[:] for r in self._m], 1.0
@@ -697,10 +754,10 @@ class Matrix:
         return self.inverted(Matrix.Identity(len(self._m)))
 
     def invert(self, fallback=None):
-        self._m = self.inverted(fallback)._m
+        self._m[:] = self.inverted(fallback)._m
 
     def identity(self):
-        self._m = Matrix.Identity(len(self._m))._m
+        self._m[:] = Matrix.Identity(len(self._m))._m
 
     def to_3x3(self):
         return Matrix([r[:3] for r in self._m[:3]])
@@ -710,7 +767,7 @@ class Matrix:
                         for j in range(4)] for i in range(4)])
 
     def to_translation(self):
-        return self.translation
+        return Vector([r[3] for r in self._m[:3]])
 
     def to_scale(self):
         s = [Vector(c[:3]).length for c in list(zip(*self._m))[:3]]
