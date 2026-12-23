@@ -1,5 +1,6 @@
 //! JSON shapes shared with `python/_sculta.py`.
 
+use crate::store::Store;
 use sculta_core::math::Vec3;
 use sculta_core::mesh::SmoothSpan;
 use sculta_core::{Material, PolyMesh};
@@ -83,6 +84,9 @@ pub struct WireObject {
     pub keep: bool,
     #[serde(default)]
     pub mesh: WireMesh,
+    /// Stored mesh to use instead of `mesh`, with its own smooth flags.
+    #[serde(default)]
+    pub geo: Option<u32>,
     #[serde(default)]
     pub mats: Vec<Material>,
     /// Smooth flag per face; empty means all flat.
@@ -100,15 +104,28 @@ pub struct WireObject {
 }
 
 impl WireObject {
-    pub fn into_mesh(self) -> Result<PolyMesh, String> {
+    pub fn into_mesh(self, store: &Store) -> Result<PolyMesh, String> {
         let ctx = |e: String| format!("bpy object '{}': {e}", self.name);
-        let mut mesh = self.mesh.geometry().map_err(ctx)?;
-        mesh.materials.clone_from(&self.mats);
-        for (face, &slot) in mesh.faces.iter_mut().zip(&self.mesh.m) {
-            face.mat_id = slot.min(self.mats.len().saturating_sub(1)) as u16;
+        let last = self.mats.len().saturating_sub(1);
+        let mut mesh;
+        let smooth: &[bool];
+        if let Some(id) = self.geo {
+            let geo = store.get(id).map_err(ctx)?;
+            mesh = geo.to_poly().map_err(ctx)?;
+            for (face, &slot) in mesh.faces.iter_mut().zip(geo.materials()) {
+                face.mat_id = (slot as usize).min(last) as u16;
+            }
+            smooth = geo.smooth();
+        } else {
+            mesh = self.mesh.geometry().map_err(ctx)?;
+            for (face, &slot) in mesh.faces.iter_mut().zip(&self.mesh.m) {
+                face.mat_id = slot.min(last) as u16;
+            }
+            smooth = &self.smooth;
         }
+        mesh.materials.clone_from(&self.mats);
         let angle = self.angle.unwrap_or(180.0);
-        let smooth_at = |i: usize| self.smooth.get(i).copied().unwrap_or(false);
+        let smooth_at = |i: usize| smooth.get(i).copied().unwrap_or(false);
         let n = mesh.faces.len();
         mesh.smooth_angle_deg = smooth_at(0).then_some(angle);
         if (1..n).any(|i| smooth_at(i) != smooth_at(0)) {

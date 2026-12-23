@@ -1,5 +1,6 @@
 //! Kernel operations requested by the running script.
 
+use crate::store::Store;
 use crate::wire::{WireMesh, WireObject};
 use crate::{part_payload, temp_scene};
 use sculta_core::boolean::{boolean_op, tool_nudge_warning, with_tool_nudge_report, BoolOp};
@@ -25,7 +26,7 @@ fn reply(mesh: &PolyMesh) -> Value {
     json!(WireMesh::from_op(mesh))
 }
 
-pub fn handle(scene: &Scene, op: &str, mut req: Value) -> Result<Value, String> {
+pub fn handle(scene: &Scene, store: &Store, op: &str, mut req: Value) -> Result<Value, String> {
     let req = &mut req;
     match op {
         "part" => {
@@ -110,7 +111,7 @@ pub fn handle(scene: &Scene, op: &str, mut req: Value) -> Result<Value, String> 
         "export" => {
             let path = PathBuf::from(take::<String>(req, "path")?);
             let yup = req["yup"].as_bool();
-            let tmp = temp_scene(scene.unit, take(req, "objects")?)?;
+            let tmp = temp_scene(scene.unit, store, take(req, "objects")?)?;
             make_parent(&path)?;
             match yup {
                 Some(yup) => {
@@ -132,7 +133,7 @@ pub fn handle(scene: &Scene, op: &str, mut req: Value) -> Result<Value, String> 
         "render" => {
             let path = PathBuf::from(take::<String>(req, "path")?);
             let objects: Vec<WireObject> = take(req, "objects")?;
-            let tmp = temp_scene(scene.unit, objects)?;
+            let tmp = temp_scene(scene.unit, store, objects)?;
             make_parent(&path)?;
             let camera: Option<Camera> = take(req, "camera")?;
             match camera {
@@ -195,7 +196,7 @@ fn key(a: usize, b: usize) -> Edge {
 
 /// Catmull-Clark on open or closed meshes with semi-sharp creases, following OpenSubdiv's vertex rules as
 /// Blender does (kernel `subsurf` handles closed solids only). `limit` moves vertices to the limit surface.
-fn subdivide(
+pub fn subdivide(
     mesh: WireMesh,
     levels: usize,
     creases: &[(usize, usize, f64)],

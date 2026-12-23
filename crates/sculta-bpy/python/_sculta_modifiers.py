@@ -1,5 +1,6 @@
 """Blender modifiers evaluated on Geo."""
 import math
+import struct
 
 import _sculta as S
 import bmesh as B
@@ -30,6 +31,11 @@ def subsurf(g, m, obj):
     levels = int(m.levels)
     if levels <= 0:
         return g
+    stored = g.ref()
+    if stored:
+        r = B._Ref()
+        S.ask(struct.pack("<BIII2B", B._ASK_SUBSURF, stored.id, r.id, levels, simple, bool(m.use_limit_surface)))
+        return Geo.of(r)
     creases = [(a, b, x["crease"]) for (a, b), x in g.e.items() if x.get("crease")] if m.use_creases else []
     return Geo.from_wire(S.call("subsurf", mesh=g.wire(), levels=levels, creases=creases, simple=simple,
                                 limit=bool(m.use_limit_surface)))
@@ -95,8 +101,7 @@ def mirror(g, m, obj):
 
 
 def _bounds(g):
-    cs = list(zip(*g.v)) or [(0,), (0,), (0,)]
-    return [min(c) for c in cs], [max(c) for c in cs]
+    return g.bounds()
 
 
 def array(g, m, obj):
@@ -116,9 +121,10 @@ def array(g, m, obj):
             length = m.curve.data._length() if m.curve else 0.0
         d = t.translation.length
         count = int((length + 1e-6) / d) + 1 if d > 1e-9 else 1
-    if len(g.f) * count > 200_000:
-        raise RuntimeError("Array '%s' would make %d faces, over the 200000 limit" % (m.name, len(g.f) * count))
-    out, n = g.copy(), len(g.v)
+    n, faces = g.info()[:2]
+    if faces * count > 200_000:
+        raise RuntimeError("Array '%s' would make %d faces, over the 200000 limit" % (m.name, faces * count))
+    out = g.copy()
 
     def copies(cur=Matrix.Identity(4)):
         for _ in range(1, max(1, count)):

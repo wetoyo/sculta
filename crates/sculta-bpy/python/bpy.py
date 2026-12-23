@@ -1,10 +1,13 @@
 """bpy: Blender's data model on top of Sculta. Operators are in _sculta_ops.py."""
 import contextlib
+import itertools
 import math
+import operator
 import os
 import re
 import sys
 import types as _pytypes
+from array import array
 
 import _sculta as S
 import _sculta_modifiers as M
@@ -262,7 +265,7 @@ class DataColl:
             for c in data.collections._items + [context.scene.collection]:
                 if x in c._objects:
                     c._objects.remove(x)
-            for o in [o for o in self._items if o._parent is x]:
+            for o in [o for o in self._items if o._parent is x] if Object._any_parent else ():
                 o.parent = None
             if context._active is x:
                 context._active = None
@@ -329,7 +332,7 @@ class MeshVertex:
         self._mesh, self.index, self._co = mesh, i, Vector(co)
         self.select, self.hide, self.bevel_weight = True, False, 0.0
 
-    co = property(lambda s: s._co, lambda s, v: s._co._v.__setitem__(slice(None), [float(c) for c in v]))
+    co = property(operator.attrgetter("_co"), lambda s, v: s._co._set(v))
     undeformed_co = co
     groups = ()
 
@@ -361,11 +364,27 @@ class MeshEdge:
 
 
 class MeshPolygon:
-    __slots__ = ("vertices", "material_index", "use_smooth", "select", "index", "loop_start", "_mesh", "hide")
+    __slots__ = ("_vs", "material_index", "use_smooth", "select", "index", "loop_start", "_mesh", "hide")
 
-    def __init__(self, mesh, i, vs, start, mat, smooth):
-        self._mesh, self.index, self.vertices, self.loop_start = mesh, i, tuple(vs), start
-        self.material_index, self.use_smooth, self.select, self.hide = mat, bool(smooth), True, False
+    def __init__(self, mesh, i, mat, smooth):
+        self._mesh, self.index, self.material_index, self.use_smooth, self.select = mesh, i, mat, smooth, True
+
+    def __getattr__(self, name):
+        if name == "hide":
+            return False
+        if name not in ("_vs", "loop_start"):
+            raise AttributeError("'MeshPolygon' object has no attribute %r" % name)
+        start = 0
+        for p, f in zip(self._mesh._p, self._mesh._g.corners()):
+            p._vs, p.loop_start = f, start
+            start += len(f)
+        return getattr(self, name)
+
+    def _set_vertices(self, vs):
+        self._vs  # read the others first
+        self._vs, self._mesh._rewired = tuple(vs), True
+
+    vertices = property(operator.attrgetter("_vs"), _set_vertices)
 
     loop_total = property(lambda s: len(s.vertices))
     loop_indices = property(lambda s: range(s.loop_start, s.loop_start + len(s.vertices)))
@@ -499,8 +518,10 @@ class Mesh(ID):
             x = self.__dict__[slot]
             if x is None:
                 x = self.__dict__[slot] = Named(getattr(self, "_make" + slot)(self._g))
-                for e, s in zip(x, self._picked.get(slot, ())):
-                    e.select = s
+                picked = self._picked.get(slot, True)
+                if picked is not True:
+                    for e, s in zip(x, picked or [False] * len(x)):
+                        e.select = s
             return x
         return property(get)
 
@@ -527,11 +548,13 @@ class Mesh(ID):
 
     def _set_geo(self, g, picked=None):
         """Keep `g`; vertex, edge and polygon objects are made when a script first looks at them.
-        `picked` holds their selection, by slot. Without it everything is selected."""
-        self._lazy = None
-        g = g.copy()
-        g.o = g.order()
-        if g.e or g.loose:
+        `picked` holds their selection by slot: a list, or one value for all. Without it all are selected."""
+        self._lazy, self._rewired = None, False
+        stored = g._r or (g.v and g.ref())
+        g = Geo.of(stored) if stored else g.copy()
+        if not stored:
+            g.o = g.order()
+        if not stored and (g.e or g.loose):
             keys, loose = [(a, b) if a < b else (b, a) for a, b in g.o], set(g.loose)
             g.e = {k: x for k, x in ((k, _edge_data(g.e.get(k, {}))) for k in keys) if x}
             g.loose = [k for k in keys if k in loose]
@@ -539,34 +562,48 @@ class Mesh(ID):
         self._v = self._e = self._p = None
         self._uvs, self._attrs = _UVLayers(), _Attributes()
         self._uvs._mesh = self._attrs._mesh = self
-        if g.uv:
+        if not stored and g.uv:
             for d, uv in zip(self._uvs.new().data, [c for f in g.uv for c in f]):
                 d.uv = uv
 
     def _make_v(self, g):
-        return (MeshVertex(self, i, p) for i, p in enumerate(g.v))
+        return (MeshVertex(self, i, p) for i, p in enumerate(g.peek(True).v))
 
     def _make_e(self, g):
-        loose = set(g.loose)
+        loose = set(g.peek().loose)
         for i, (a, b) in enumerate(g.o):
             k = (a, b) if a < b else (b, a)
             yield MeshEdge(i, (a, b), g.e.get(k, {}), k in loose)
 
     def _make_p(self, g):
-        start = 0
-        for i, f in enumerate(g.f):
-            yield MeshPolygon(self, i, f, start, g.m[i], g.s[i])
-            start += len(f)
+        m, s = g.attrs()
+        return map(MeshPolygon, itertools.repeat(self), range(len(m)), m, map(bool, s))
 
     def _selected(self, slot):
-        """Selection of the elements in a slot, or None when all are selected."""
+        """Selection of the elements in a slot, or None when all are selected and False when none are."""
         self._need()
         x = self.__dict__[slot]
-        return self._picked.get(slot) if x is None else [e.select for e in x]
+        if x is None:
+            picked = self._picked.get(slot, True)
+            return None if picked is True else picked
+        return [e.select for e in x]
 
     def _geo(self):
         self._need()
         uv, g, vs, es, ps = None, self._g, self._v, self._e, self._p
+        if g._r and not self._uvs and not self._rewired and not (es and any(e._x() for e in es)):
+            if vs:
+                g = g.with_points(array("d", itertools.chain.from_iterable([v._co._v for v in vs])))
+            if ps:
+                m, s = [p.material_index for p in ps], [p.use_smooth for p in ps]
+                try:
+                    g = g.with_attrs(m, s)
+                except (OverflowError, TypeError):
+                    g = None
+            if g:
+                return g.copy()
+            g = self._g
+        g.peek()
         if self._uvs:
             ps = self.polygons
             flat = [list(d.uv) for d in self._uvs[0].data]
@@ -581,6 +618,20 @@ class Mesh(ID):
                    [e.key for e in es if e.is_loose], uv, [e.vertices for e in es])
 
     def from_pydata(self, vertices, edges, faces, shade_flat=True):
+        vertices, edges, faces = list(vertices), list(edges), list(faces)
+        if not edges and vertices and faces:
+            try:
+                corners = list(itertools.chain.from_iterable(faces))
+                if min(map(len, faces)) > 2 and set(map(len, vertices)) == {3} \
+                        and set(map(type, corners)) == {int} and 0 <= min(corners) and max(corners) < len(vertices):
+                    g = Geo()
+                    g.v, g.f, g.m, g.s = vertices, faces, [0], [0]  # sent as they are
+                    stored = g.ref()
+                    if stored:
+                        self._set_geo(Geo.of(stored))
+                        return
+            except TypeError:
+                pass
         vs = [tuple(float(c) for c in v) for v in vertices]
         fs = [[int(i) for i in f] for f in faces]
         for f in fs:
@@ -609,6 +660,12 @@ class Mesh(ID):
         return len(g.f) != n
 
     def transform(self, m, shape_keys=False):
+        if self._v is None and not self._uvs:
+            self._need()
+            g = self._g._do(B._TRANSFORM, B._place(m.to_4x4()._m), True) if self._g._r else None
+            if g:
+                self._g = g
+                return
         for v in self.vertices:
             v.co = m @ v._co
 
@@ -1439,6 +1496,7 @@ class _Slot:
 
 class Object(ID):
     _coll = "objects"
+    _any_parent = False  # until one is set, removing an object need not look for its children
     location, scale = _vecprop("_loc"), _vecprop("_scl")
     delta_location = _vecprop("_dloc")
 
@@ -1546,6 +1604,7 @@ class Object(ID):
     @parent.setter
     def parent(self, p):
         self._parent = p
+        Object._any_parent = True
         self.matrix_parent_inverse = Matrix.Identity(4)
 
     children = property(lambda s: [o for o in data.objects if o._parent is s])
@@ -2191,17 +2250,23 @@ def _payload(objects, final=False):
         if not isinstance(d, (Mesh, Curve)):
             return
         g = o._evaluated_geo().copy()
-        if not g.f:
-            if g.v:
+        points, faces = g.info()[:2]
+        if not faces:
+            if points:
                 bare.append(name)
             return
         mw = extra @ o.matrix_world if extra is not None else o.matrix_world
         g.transform(mw)
         mats = [m._kernel() if m else dict(DEFAULT_MAT) for m in d.materials]
-        out.append({"name": name, "mesh": {"v": [c for p in g.v for c in p], "f": g.f, "m": g.m}, "mats": mats,
-                    "smooth": g.s if any(g.s) else [], "uv": g.uv or [],
+        out.append({"name": name, "mats": mats, "origin": list(mw.translation),
                     "angle": math.degrees(d._angle) if getattr(d, "_angle", None) is not None else None,
-                    "unwrap": bool(getattr(d, "_unwrap", False)) and not g.uv, "origin": list(mw.translation)})
+                    "unwrap": bool(getattr(d, "_unwrap", False)) and not (g._r is None and g.uv)})
+        if g._r:
+            S.kept.append(g._r)
+            out[-1]["geo"] = g._r.id
+        else:
+            out[-1].update(mesh={"v": [c for p in g.v for c in p], "f": g.f, "m": g.m},
+                           smooth=g.s if any(g.s) else [], uv=g.uv or [])
     for o in objects:
         if o.type == "EMPTY" and o._icoll is not None:
             for c in o._icoll.all_objects:

@@ -1,21 +1,24 @@
 //! sculta-bpy: run Blender Python (`bpy`, `bmesh`, `mathutils`) scripts on the Sculta kernel.
 //!
 //! The script runs in a real Python interpreter against the modules in `python/`, which are embedded in
-//! the binary and sent over the child's stdin (nothing is written to disk). Those modules hold the scene
-//! and call back here, one JSON line per request, for booleans, bevels, subdivision, import, export and
-//! rendering. The finished objects are committed to the [`Scene`] as ordinary parts in one transaction.
+//! the binary and sent over the child's stdin (nothing is written to disk). Those modules hold the scene.
+//! Meshes live here in a [`store::Store`]: Python queues binary commands and passes ids around, and only
+//! copies a mesh over when the script looks inside it. Booleans, bevels, import, export and rendering are
+//! JSON requests. The finished objects are committed to the [`Scene`] as ordinary parts in one transaction.
 
 mod geometry;
 mod process;
+mod store;
 mod wire;
 
-use process::Python;
+use process::{Python, Request};
 use sculta_core::mesh::Pivot;
 use sculta_core::{Observation, PolyMesh, Scene, SceneError};
 use sculta_lang::LangError;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Instant;
+use store::Store;
 use wire::{WireMesh, WireObject};
 
 pub use sculta_lang::is_blender_python;
@@ -161,14 +164,24 @@ fn run_script(
         "persist": options.persist,
     }))?;
 
+    let mut store = Store::default();
     loop {
-        let req = py.next_request()?;
+        let req = match py.next_request()? {
+            Request::Json(req) => req,
+            Request::Mesh { stream, asks } => {
+                if let Some(answer) = store.run(&stream, asks) {
+                    py.answer(&answer)?;
+                }
+                continue;
+            }
+        };
         let op = req["op"].as_str().unwrap_or("").to_string();
         match op.as_str() {
             "finish" => {
                 py.exit();
                 let printed = clip_text(req["printed"].as_str().unwrap_or(""));
-                commit(scene, &req)?;
+                store.check().map_err(LangError::Message)?;
+                commit(scene, &store, &req)?;
                 return Ok((req["state"].as_str().unwrap_or("").to_string(), printed));
             }
             "error" => {
@@ -182,7 +195,10 @@ fn run_script(
                 return Err(LangError::Message(msg));
             }
             _ => {
-                let reply = match geometry::handle(scene, &op, req) {
+                let done = store
+                    .check()
+                    .and_then(|()| geometry::handle(scene, &store, &op, req));
+                let reply = match done {
                     Ok(v) => json!({ "ok": v }),
                     Err(e) => json!({ "err": e }),
                 };
@@ -204,7 +220,7 @@ fn clip_text(text: &str) -> String {
     format!("... ({start} bytes cut)\n{}", &text[start..])
 }
 
-fn commit(scene: &mut Scene, req: &Value) -> Result<(), LangError> {
+fn commit(scene: &mut Scene, store: &Store, req: &Value) -> Result<(), LangError> {
     let objects: Vec<WireObject> = serde_json::from_value(req["objects"].clone())
         .map_err(|e| LangError::Message(format!("bpy: bad object payload: {e}")))?;
     for name in scene.part_names() {
@@ -220,7 +236,7 @@ fn commit(scene: &mut Scene, req: &Value) -> Result<(), LangError> {
             continue; // made in Sculta-Pipe and not touched by this script
         }
         let name = obj.name.clone();
-        let mesh = obj.into_mesh().map_err(LangError::Message)?;
+        let mesh = obj.into_mesh(store).map_err(LangError::Message)?;
         if scene.get_part(&name).is_ok_and(|old| same_part(old, &mesh)) {
             continue;
         }
@@ -248,12 +264,16 @@ fn same_part(old: &PolyMesh, new: &PolyMesh) -> bool {
 }
 
 /// Build a throwaway scene from script objects, for exports and renders the script asks for itself.
-fn temp_scene(unit: sculta_core::Unit, objects: Vec<WireObject>) -> Result<Scene, String> {
+fn temp_scene(
+    unit: sculta_core::Unit,
+    store: &Store,
+    objects: Vec<WireObject>,
+) -> Result<Scene, String> {
     let mut tmp = Scene::new();
     tmp.unit = unit;
     for obj in objects {
         let name = obj.name.clone();
-        tmp.set_part(name, obj.into_mesh()?)
+        tmp.set_part(name, obj.into_mesh(store)?)
             .map_err(|e: SceneError| e.to_string())?;
     }
     Ok(tmp)

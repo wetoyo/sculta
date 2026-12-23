@@ -3,12 +3,23 @@ import math
 import struct
 import sys
 import types
+from math import floor
 
 _AX = {"x": 0, "y": 1, "z": 2, "w": 3}
 
 
 def _nums(v):
-    return [float(c) for c in v]
+    return list(map(float, v))
+
+
+_new = object.__new__
+
+
+def _dot(a, b):
+    t = 0.0
+    for x, y in zip(a, b):
+        t += x * y
+    return t
 
 
 class _Seq:
@@ -67,24 +78,35 @@ class Vector(_Seq):
     __slots__ = ()
 
     def __init__(self, seq=(0.0, 0.0, 0.0)):
-        self._v = _nums(seq)
+        self._v = list(map(float, seq))
+
+    def _set(self, seq):
+        """Take over the values, keeping the object."""
+        self._v[:] = seq._v if type(seq) is Vector else list(map(float, seq))
 
     @classmethod
     def Fill(cls, size, fill=0.0):
         return cls([fill] * size)
 
     def _o(self, o):
+        if type(o) is Vector:
+            o = o._v
         if len(o) != len(self._v):
             raise ValueError("Vector operation: vectors must have the same dimensions")
         return o
 
+    # Scripts spend most of their time in these few, hence the direct forms.
     def __add__(self, o):
-        return Vector([a + b for a, b in zip(self._v, self._o(o))])
+        r = _new(Vector)
+        r._v = [a + b for a, b in zip(self._v, self._o(o))]
+        return r
 
     __radd__ = __add__
 
     def __sub__(self, o):
-        return Vector([a - b for a, b in zip(self._v, self._o(o))])
+        r = _new(Vector)
+        r._v = [a - b for a, b in zip(self._v, self._o(o))]
+        return r
 
     def __rsub__(self, o):
         return Vector([b - a for a, b in zip(self._v, self._o(o))])
@@ -99,7 +121,13 @@ class Vector(_Seq):
 
     def __mul__(self, o):
         if isinstance(o, (int, float)):
-            return Vector([a * o for a in self._v])
+            r, v = _new(Vector), self._v
+            if len(v) == 3:
+                x, y, z = v
+                r._v = [x * o, y * o, z * o]
+            else:
+                r._v = [a * o for a in v]
+            return r
         if isinstance(o, Vector):
             return Vector([a * b for a, b in zip(self._v, self._o(o))])
         try:
@@ -138,7 +166,10 @@ class Vector(_Seq):
         return self.length > Vector(o).length
 
     def dot(self, o):
-        return sum(a * b for a, b in zip(self._v, self._o(o)))
+        t = 0.0
+        for a, b in zip(self._v, self._o(o)):
+            t += a * b
+        return t
 
     def cross(self, o):
         if len(self._v) == 2:
@@ -149,7 +180,10 @@ class Vector(_Seq):
 
     @property
     def length(self):
-        return math.sqrt(sum(a * a for a in self._v))
+        t = 0.0
+        for a in self._v:
+            t += a * a
+        return math.sqrt(t)
 
     @length.setter
     def length(self, val):
@@ -159,7 +193,7 @@ class Vector(_Seq):
 
     @property
     def length_squared(self):
-        return sum(a * a for a in self._v)
+        return self.dot(self)
 
     def normalized(self):
         n = self.length
@@ -248,9 +282,10 @@ class Vector(_Seq):
 
 def _axis_prop(i):
     def get(self):
-        if i >= len(self._v):
-            raise AttributeError("Vector has no component %d" % i)
-        return self._v[i]
+        try:
+            return self._v[i]
+        except IndexError:
+            raise AttributeError("Vector has no component %d" % i) from None
 
     def put(self, val):
         self._v[i] = float(val)
@@ -588,15 +623,22 @@ class Matrix:
 
     def __matmul__(self, o):
         if isinstance(o, Matrix):
-            cols = list(zip(*o._m))
-            return Matrix([[sum(a * b for a, b in zip(r, c)) for c in cols] for r in self._m])
-        v = list(o)
+            m = _new(Matrix)
+            cols, m._m = list(zip(*o._m)), []
+            if len(cols) == 4 and len(o._m) == 4 and len(self._m[0]) == 4:
+                for a, b, c, d in self._m:
+                    m._m.append([0.0 + a * e + b * f + c * g + d * h for e, f, g, h in cols])
+            else:
+                for r in self._m:
+                    m._m.append([_dot(r, c) for c in cols])
+            return m
+        v = o._v if type(o) is Vector else list(o)
         if len(self._m) == 4 and len(v) == 3:
             x, y, z = v
             return Vector([r[0] * x + r[1] * y + r[2] * z + r[3] for r in self._m[:3]])
         if len(v) != len(self._m[0]):
             raise ValueError("Matrix multiplication: size mismatch")
-        return Vector([sum(a * b for a, b in zip(r, v)) for r in self._m])
+        return Vector([_dot(r, v) for r in self._m])
 
     def __mul__(self, f):
         if isinstance(f, Matrix):
@@ -778,17 +820,34 @@ def _grad(h, x, y, z):
     return (u if h & 1 == 0 else -u) + (v if h & 2 == 0 else -v)
 
 
+_SLOPES = [tuple(_grad(h, *axis) for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1))) for h in range(16)]
+_cells = {}  # lattice cell -> gradient at each of its corners
+
+
 def _perlin(p):
-    x, y, z = (list(p) + [0.0, 0.0])[:3]
-    X, Y, Z = math.floor(x), math.floor(y), math.floor(z)
+    x, y, z = p if len(p) == 3 else (list(p) + [0.0, 0.0])[:3]
+    X, Y, Z = floor(x), floor(y), floor(z)
     x, y, z = x - X, y - Y, z - Z
-    u, v, w = (t * t * t * (t * (t * 6 - 15) + 10) for t in (x, y, z))
-
-    def mix(a, b, t):
-        return a + (b - a) * t
-
-    c = [_grad(_hash(X + i, Y + j, Z + k), x - i, y - j, z - k) for k in (0, 1) for j in (0, 1) for i in (0, 1)]
-    return mix(mix(mix(c[0], c[1], u), mix(c[2], c[3], u), v), mix(mix(c[4], c[5], u), mix(c[6], c[7], u), v), w)
+    cell = _cells.get((X, Y, Z))
+    if cell is None:
+        if len(_cells) > 50_000:
+            _cells.clear()
+        cell = _cells[X, Y, Z] = [_SLOPES[_hash(X + i, Y + j, Z + k) & 15]
+                                  for k in (0, 1) for j in (0, 1) for i in (0, 1)]
+    ((ax, ay, az), (bx, by, bz), (cx, cy, cz), (dx, dy, dz),
+     (ex, ey, ez), (fx, fy, fz), (gx, gy, gz), (hx, hy, hz)) = cell
+    u, v, w = x * x * x * (x * (x * 6 - 15) + 10), y * y * y * (y * (y * 6 - 15) + 10), z * z * z * (z * (z * 6 - 15) + 10)
+    i, j, k = x - 1, y - 1, z - 1
+    # Mix the corners along x, then y, then z.
+    a, c = ax * x + ay * y + az * z, cx * x + cy * j + cz * z
+    e, g = ex * x + ey * y + ez * k, gx * x + gy * j + gz * k
+    a += (bx * i + by * y + bz * z - a) * u
+    c += (dx * i + dy * j + dz * z - c) * u
+    e += (fx * i + fy * y + fz * k - e) * u
+    g += (hx * i + hy * j + hz * k - g) * u
+    a += (c - a) * v
+    e += (g - e) * v
+    return a + (e - a) * w
 
 
 noise = types.ModuleType("mathutils.noise")

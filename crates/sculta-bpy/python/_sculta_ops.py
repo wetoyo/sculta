@@ -515,8 +515,7 @@ def object_join():
                 mats.append(m)
                 at = len(mats) - 1
             slot[i] = at
-        h.m = [slot.get(i, slot[len(src) - 1]) for i in h.m]
-        return h
+        return h, list(slot.values())
     g.extend(map(moved, others))
     a._data._set_geo(g)
     if all(m is None for m in mats):

@@ -1,7 +1,12 @@
 """bmesh: editable linked mesh, `bmesh.ops`, and the same operators as used by bpy.ops.mesh."""
+import itertools
 import math
+import operator
+import struct
 import sys
 import types as _pytypes
+import weakref
+from array import array
 
 import _sculta as S
 from mathutils import Matrix, Vector
@@ -86,11 +91,65 @@ def weld_map(pts, dist, movable=None):
     return rep
 
 
+# Commands of the kernel's mesh store; kept in step with store.rs.
+(_FREE, _NEW, _WELD, _NORMALS, _SOLIDIFY, _ATTRS, _COORDS, _DELETE, _JOIN, _TRANSFORM, _BALL) = range(1, 12)
+(_ASK_INFO, _ASK_COORDS, _ASK_FACES, _ASK_ATTRS, _ASK_ALL, _ASK_BOUNDS, _ASK_SUBSURF) = range(128, 135)
+_MIXED = 0xFFFFFFFF
+_u32s, _head = struct.Struct("<I").pack, struct.Struct("<BII").pack
+#: Off, every operation runs in Python. The tests compare both.
+STORE = sys.byteorder == "little" and array("I").itemsize == 4
+
+
+class _Ref:
+    """A mesh in the kernel's store. It never changes, so any number of Geo may share it."""
+    __slots__ = ("id", "info", "points")
+    _ids = itertools.count(1)
+
+    def __init__(self, info=None):
+        self.id, self.info = next(self._ids), info  # (verts, faces, corners, slot, smooth) once known
+        self.points = None  # kept only for the shared icospheres
+
+    def __del__(self):
+        try:
+            S.send(struct.pack("<BI", _FREE, self.id))
+        except Exception:  # the interpreter is shutting down
+            pass
+
+
+def _per_face(vals):
+    """One value for all faces, or a list."""
+    if not vals or vals.count(vals[0]) == len(vals):
+        return b"\1" + _u32s(int(vals[0]) if vals else 0)
+    return b"\2" + array("I", vals).tobytes()
+
+
+def _points(flat):
+    """[x, y, z, x, ...] as a list of [x, y, z]."""
+    it = iter(flat)
+    return list(map(list, zip(it, it, it)))
+
+
+def _split(corners, counts):
+    """Cut a flat list into one tuple per face."""
+    it = iter(corners)
+    for n, run in itertools.groupby(counts):
+        yield from itertools.islice(zip(*[it] * n), len(list(run))) if n else (() for _ in run)
+
+
+def _place(rows, mirrored=False):
+    return struct.pack("<B12d", mirrored, *rows[0], *rows[1], *rows[2])
+
+
 class Geo:
-    """Indexed mesh used between Mesh, BMesh, the modifiers and the kernel."""
-    __slots__ = ("v", "f", "m", "s", "e", "loose", "uv", "o")
+    """Indexed mesh used between Mesh, BMesh, the modifiers and the kernel.
+
+    With `_r` set the mesh is in the kernel's store and operations run there. Looking at a field copies the
+    mesh here, after which it is an ordinary Python one again."""
+    __slots__ = ("v", "f", "m", "s", "e", "loose", "uv", "o", "_r")
+    _FIELDS = __slots__[:-1]
 
     def __init__(self, v=(), f=(), m=None, s=None, e=None, loose=None, uv=None, o=None):
+        self._r = None
         self.v = [list(map(float, p)) for p in v]
         self.f = [list(p) for p in f]
         self.m = list(m) if m is not None else [0] * len(self.f)
@@ -101,7 +160,144 @@ class Geo:
         self.o = o                      # edges in Blender's order and direction, or None
 
     def copy(self):
+        if self._r:
+            return Geo.of(self._r)
         return Geo(self.v, self.f, self.m, self.s, self.e, self.loose, self.uv, self.o)
+
+    @classmethod
+    def of(cls, ref):
+        g = cls.__new__(cls)
+        g._r = ref
+        return g
+
+    def __getattr__(self, name):
+        if name not in Geo._FIELDS or self._r is None:
+            raise AttributeError(name)
+        self.peek()
+        self._r = None  # the caller may change the lists
+        return getattr(self, name)
+
+    def __reduce__(self):
+        g = self.copy().peek() if self._r else self
+        return Geo, tuple(getattr(g, k) for k in Geo._FIELDS)
+
+    def _has(self, name):
+        """Whether a field is here already."""
+        try:
+            Geo.__dict__[name].__get__(self)
+        except AttributeError:
+            return False
+        return True
+
+    def peek(self, points_only=False):
+        """Copy a stored mesh here and keep it in the store as well. For callers that only read."""
+        if self._r is None:
+            return self
+        if self._has("f") or (points_only and self._has("v")):
+            return self
+        if points_only:
+            self.v = _points(self.points())
+            return self
+        raw = S.ask(struct.pack("<BI", _ASK_ALL, self._r.id))
+        nv, nf, nc, nl, no = struct.unpack_from("<5I", raw)
+        pts, ints = array("d"), array("I")
+        pts.frombytes(raw[20:20 + nv * 24])
+        ints.frombytes(raw[20 + nv * 24:])
+        at = nf + nc
+        self.v, self.f = _points(pts), list(map(list, _split(ints[nf:at], ints[:nf])))
+        self.m, self.s = ints[at:at + nf].tolist(), list(map(bool, ints[at + nf:at + 2 * nf]))
+        at += 2 * nf
+        pairs = ints[at:].tolist()
+        pairs = list(zip(pairs[::2], pairs[1::2]))
+        self.loose, self.o, self.e, self.uv = pairs[:nl], pairs[nl:], {}, None
+        return self
+
+    def ref(self):
+        """The stored mesh, sending it over first if need be. None if it has data the store lacks."""
+        if self._r or not STORE or self.e or self.uv:
+            return self._r
+        chain = itertools.chain.from_iterable
+        try:
+            corners, flat = array("I", chain(self.f)), array("d", chain(self.v))
+            if len(flat) != 3 * len(self.v):
+                return None
+            r = _Ref()
+            S.send(b"".join((
+                struct.pack("<BI5I", _NEW, r.id, len(self.v), len(self.f), len(corners), len(self.loose),
+                            len(self.o or ())),
+                flat.tobytes(), array("I", map(len, self.f)).tobytes(), corners.tobytes(), _per_face(self.m),
+                _per_face(self.s), array("I", chain(self.loose)).tobytes(),
+                array("I", chain(self.o or ())).tobytes())))
+        except (OverflowError, TypeError):
+            return None
+        return r
+
+    def _store(self, ref):
+        for k in Geo._FIELDS:
+            try:
+                delattr(self, k)
+            except AttributeError:
+                pass
+        self._r = ref
+        return self
+
+    def _do(self, op, data=b"", info=None):
+        """New stored mesh made from this one, or None without the store."""
+        src = self.ref()
+        if src is None:
+            return None
+        r = _Ref(info and src.info)
+        S.send(_head(op, r.id, src.id) + data)
+        return Geo.of(r)
+
+    def info(self):
+        """(verts, faces, corners, slot, smooth); the last two are _MIXED when faces differ."""
+        r = self._r
+        if r is None:
+            return len(self.v), len(self.f), 0, _MIXED, _MIXED
+        if r.info is None:
+            r.info = struct.unpack("<5I", S.ask(struct.pack("<BI", _ASK_INFO, r.id)))
+        return r.info
+
+    def attrs(self):
+        """Material slot and smooth flag per face."""
+        if self._r is None:
+            return self.m, self.s
+        _, n, _, slot, smooth = self.info()
+        if slot != _MIXED and smooth != _MIXED:
+            return [slot] * n, [bool(smooth)] * n
+        raw = array("I")
+        raw.frombytes(S.ask(struct.pack("<BI", _ASK_ATTRS, self._r.id)))
+        return raw[:n].tolist(), list(map(bool, raw[n:]))
+
+    def corners(self):
+        """Vertices of each face, for reading."""
+        if self._r is None or self._has("f"):
+            return map(tuple, self.f)
+        n, ints = self.info()[1], array("I")
+        ints.frombytes(S.ask(struct.pack("<BI", _ASK_FACES, self._r.id)))
+        return _split(ints[n:], ints[:n])
+
+    def points(self):
+        """Flat coordinates."""
+        if self._r.points is not None:
+            return self._r.points
+        out = array("d")
+        out.frombytes(S.ask(struct.pack("<BI", _ASK_COORDS, self._r.id)))
+        return out
+
+    def bounds(self):
+        if self._r:
+            b = struct.unpack("<6d", S.ask(struct.pack("<BI", _ASK_BOUNDS, self._r.id)))
+            return list(b[:3]), list(b[3:])
+        cs = list(zip(*self.v)) or [(0,), (0,), (0,)]
+        return [min(c) for c in cs], [max(c) for c in cs]
+
+    def with_points(self, flat):
+        return self._do(_COORDS, flat.tobytes(), True)
+
+    def with_attrs(self, m, s):
+        return self._do(_ATTRS, _per_face(m) + _per_face(s))
 
     def edges(self):
         """edge -> faces, in first-use order."""
@@ -159,6 +355,8 @@ class Geo:
 
     def transform(self, mat):
         m = mat._m
+        if self._r:
+            return self._store(self._do(_TRANSFORM, _place(m, mat.is_negative), True)._r)
         self.v = [[r[0] * x + r[1] * y + r[2] * z + r[3] for r in m[:3]] for x, y, z in self.v]
         if mat.is_negative:
             self.flip()
@@ -173,10 +371,30 @@ class Geo:
         self.extend((o,))
 
     def extend(self, others):
-        """Append many meshes. Work is proportional to what is added, not to the size of the result."""
+        """Append many meshes, each a Geo or (Geo, slots) to renumber its material slots. Work is proportional
+        to what is added, not to the size of the result."""
+        first, parts, others = self.ref(), [], iter(others)
+        if first:
+            parts.append(struct.pack("<IBI", first.id, 2, 0))
+            held, held_slots = [first], []
+            for o in others:
+                g, slots = o if isinstance(o, tuple) else (o, ())
+                r = g.ref()
+                if r is None:  # start over in Python
+                    others = itertools.chain([(Geo.of(h), s) for h, s in zip(held[1:], held_slots)], [o], others)
+                    break
+                held.append(r)
+                held_slots.append(slots)
+                parts.append(struct.pack("<IBI%dI" % len(slots), r.id, 2, len(slots), *slots))
+            else:
+                r = _Ref()
+                S.send(struct.pack("<BII", _JOIN, r.id, len(parts)) + b"".join(parts))
+                self._store(r)
+                return
         listed = False  # self.o already names every edge, so it only needs the new ones
         self.uv = list(self.uv) if self.uv else None  # copies share the list
         for o in others:
+            o, slots = o if isinstance(o, tuple) else (o, ())
             n = len(self.v)
             if self.o or o.o:
                 if not listed:
@@ -190,7 +408,7 @@ class Geo:
                 self.uv = None
             self.v += [list(p) for p in o.v]
             self.f += [[i + n for i in f] for f in o.f]
-            self.m += o.m
+            self.m += [slots[min(m, len(slots) - 1)] for m in o.m] if slots else o.m
             self.s += o.s
             self.e.update({(a + n, b + n): dict(x) for (a, b), x in o.e.items()})
             self.loose += [(a + n, b + n) for a, b in o.loose]
@@ -347,13 +565,25 @@ class _Elem:
 
 
 class BMVert(_Elem):
-    __slots__ = ("_co", "_edges", "_n")
+    __slots__ = ("_co", "_edges", "_n", "_i")
+    _LATER = {"tag": False, "hide": False, "_ld": None, "_n": None}
 
     def __init__(self, bm, co):
         super().__init__(bm)
         self._co, self._edges, self._n = Vector(co), {}, None
 
-    co = property(lambda s: s._co, lambda s, v: s._co._v.__setitem__(slice(None), [float(c) for c in v]))
+    def __getattr__(self, name):
+        """Slots BMesh._points left out."""
+        if name in BMVert._LATER:
+            return BMVert._LATER[name]
+        if name != "_edges":
+            raise AttributeError("'BMVert' object has no attribute %r" % name)
+        if self._bm is None:
+            return {}
+        self._bm._open()
+        return self._edges
+
+    co = property(operator.attrgetter("_co"), lambda s, v: s._co._set(v))
     link_edges = property(lambda s: list(s._edges))
     link_faces = property(lambda s: list(dict.fromkeys(f for e in s._edges for f in e._faces)))
     link_loops = property(lambda s: [lp for f in s.link_faces for lp in f.loops if lp.vert is s])
@@ -639,6 +869,12 @@ class _ElemSeq:
     def __init__(self, bm):
         self._bm, self._d, self._cache, self.layers, self.active = bm, {}, None, _Layers(), None
 
+    def __getattr__(self, name):
+        if name != "_d":
+            raise AttributeError(name)
+        self._bm._open()
+        return self.__dict__["_d"]
+
     def _list(self):
         if self._cache is None:
             self._cache = list(self._d)
@@ -684,6 +920,16 @@ class _ElemSeq:
 
 
 class BMVertSeq(_ElemSeq):
+    def _list(self):
+        return super()._list() if self._bm._later is None else self._bm._points()
+
+    def __len__(self):
+        bm = self._bm
+        return len(self._d) if bm._later is None else len(bm._light) if bm._light else bm._later.info()[0]
+
+    def __iter__(self):
+        return iter(list(self._list()))
+
     def new(self, co=(0.0, 0.0, 0.0), example=None):
         return self._add(BMVert(self._bm, co))
 
@@ -763,8 +1009,75 @@ class BMesh:
         self.loops = _pytypes.SimpleNamespace(layers=_Layers())
         self.select_mode, self.select_history = {"VERT"}, []
         self._mesh = None
+        # A mesh nobody has looked into stays a Geo: elements are made when a script asks for them.
+        self._later = None      # the Geo, or None once there are elements
+        self._light = None      # its vertices, when only those have been asked for
+        self._lent = None       # weak: result of the operator that made it, not read yet
+        self._picked, self._numbered = (False,) * 3, False
+
+    def _defer(self, g, picked=(False,) * 3, numbered=False):
+        """Take over a Geo without making elements; False if this mesh is not empty or `g` cannot wait."""
+        if not STORE or self._later is not None or self.verts._d or (g._r is None and (g.e or g.uv)):
+            return False
+        for s in (self.faces, self.edges, self.verts):
+            del s._d
+            s._cache = None
+        self._later, self._light, self._lent, self._picked, self._numbered = g, None, None, picked, numbered
+        return True
+
+    def _settle(self):
+        """Fill in an unread operator result before its elements change."""
+        lent, self._lent = self._lent and self._lent(), None
+        if lent is not None:
+            lent.fill()
+
+    def _points(self):
+        """Vertices without their edges. Touching an edge opens the mesh."""
+        if self._light is None:
+            g, make, vec = self._later, BMVert.__new__, Vector.__new__
+            picked, numbered, self._light = self._picked[0], self._numbered, []
+            for i, p in enumerate(g.v if g._r is None else _points(g.points())):
+                v = make(BMVert)
+                v._bm, v._s, v._i, v.index = self, picked, i, i if numbered else -1
+                co = v._co = vec(Vector)
+                co._v = p if g._r else list(p)
+                self._light.append(v)
+        return self._light
+
+    def _now(self):
+        """The waiting Geo with any vertex a script moved."""
+        if self._light:
+            flat = array("d", itertools.chain.from_iterable([v._co._v for v in self._light]))
+            g = self._later.with_points(flat)
+            if g is None:
+                g = self._later.copy()
+                g.v = _points(flat)
+            self._later = g
+        return self._later
+
+    def _open(self):
+        """Make every element."""
+        if self._later is None:
+            return
+        self._settle()
+        g, light, picked = self._now(), self._light, self._picked
+        self._later = self._light = None
+        for s in (self.faces, self.edges, self.verts):
+            s._d, s._cache = {}, None
+        self._load(g.copy(), light)
+        for s, on in zip((self.verts, self.edges, self.faces), picked):
+            if on and not (light and s is self.verts):
+                for x in s._d:
+                    x._s = True
+            if self._numbered:
+                s.index_update()
+
+    def _whole(self, seq, items):
+        """Whether an operator got every element of a mesh that is still waiting."""
+        return self._later is not None and items is seq
 
     def clear(self):
+        self._later = self._light = self._lent = None
         for s in (self.faces, self.edges, self.verts):
             s._d, s._cache = {}, None
 
@@ -805,12 +1118,18 @@ class BMesh:
         return [tuple(f.loops[i] for i in t) for f in self.faces for t in ear_clip([v._co._v for v in f._verts])]
 
     def transform(self, matrix, filter=None):
-        for v in self.verts:
-            v.co = matrix @ v._co
+        _affine(self, self.verts, matrix.to_4x4()._m)
 
-    def _load(self, g):
-        """Append a Geo; returns its new (verts, faces)."""
-        vs = [self.verts.new(p) for p in g.v]
+    def _load(self, g, verts=None):
+        """Append a Geo; returns its new (verts, faces). `verts` are vertices already made for it."""
+        if verts is None:
+            vs = [self.verts.new(p) for p in g.v]
+        else:
+            vs = verts
+            for v in vs:
+                v._edges = {}
+            self.verts._d.update(dict.fromkeys(vs))
+            self.verts._cache = None
         fs, edges = [], {}
 
         def edge(a, b):
@@ -849,7 +1168,9 @@ class BMesh:
         return vs, fs
 
     def _geo(self):
-        ids = {v: i for i, v in enumerate(self.verts)}
+        if self._later is not None and not self.loops.layers.uv.active:
+            return self._now().copy()
+        ids = {v: i for i, v in enumerate(self.verts._d)}
         fs = list(self.faces)
         g = Geo([v._co._v for v in ids], [[ids[v] for v in f._verts] for f in fs],
                 [f.material_index for f in fs], [f.smooth for f in fs])
@@ -883,16 +1204,20 @@ class BMesh:
         return self._load(g)
 
     def from_mesh(self, mesh, face_normals=True, vertex_normals=True, use_shape_key=False, shape_key_index=0):
+        g, picked = mesh._geo(), [mesh._selected(k) for k in ("_v", "_e", "_p")]
+        picked = [True if p is None or p and p.count(True) == len(p) else p for p in picked]
+        if all(p is True or p is False for p in picked) and self._defer(g, tuple(picked), True):
+            return
         empty = not self.verts
-        vs, fs = self._load(mesh._geo())
+        vs, fs = self._load(g)
         for new, picked in zip((vs, fs), (mesh._selected("_v"), mesh._selected("_p"))):
-            for x, s in zip(new, picked or [True] * len(new)):
+            for x, s in zip(new, [picked is None] * len(new) if picked in (None, False) else picked):
                 x._s = s
         picked = mesh._selected("_e")
         if picked is None and empty:
             for e in self.edges:
                 e._s = True
-        elif picked is None or any(picked):
+        elif picked is None or picked and any(picked):
             for me in mesh.edges:
                 if me.select:
                     _find_edge(vs[me.vertices[0]], vs[me.vertices[1]])._s = True
@@ -903,6 +1228,11 @@ class BMesh:
         self._load(obj._evaluated_geo())
 
     def to_mesh(self, mesh):
+        if self._later is not None:
+            g, (v, e, f) = self._geo(), self._picked
+            if self._later is not None:
+                mesh._set_geo(g, {"_v": [x._s for x in self._light] if self._light else v, "_e": e, "_p": f})
+                return
         mesh._set_geo(self._geo(), {"_v": [v._s for v in self.verts], "_e": [e._s for e in self.edges],
                                     "_p": [f._s for f in self.faces]})
 
@@ -938,6 +1268,27 @@ def _all_verts(geom):
 def _move(verts, fn):
     for v in verts:
         v.co = fn(v._co)
+
+
+def _affine(bm, verts, *steps):
+    """Move vertices by each matrix (rows) in turn."""
+    if bm._whole(bm.verts, verts) and bm._light is None:
+        g = bm._later
+        for m in steps:
+            g = g and g._do(_TRANSFORM, _place(m), True)
+        if g:
+            bm._later = g
+            return
+    points = [v._co._v for v in verts]
+    for (a, b, c, d), (e, f, g, h), (i, j, k, n) in (m[:3] for m in steps):
+        for p in points:
+            x, y, z = p
+            p[0], p[1], p[2] = a * x + b * y + c * z + d, e * x + f * y + g * z + h, i * x + j * y + k * z + n
+
+
+def _shift(t, sign=1.0):
+    x, y, z = t
+    return (1.0, 0.0, 0.0, sign * x + 0.0), (0.0, 1.0, 0.0, sign * y + 0.0), (0.0, 0.0, 1.0, sign * z + 0.0)
 
 
 def _region_boundary(faces):
@@ -1064,6 +1415,17 @@ def inset(bm, faces, thickness, depth=0.0, individual=False, even=True, use_boun
 
 
 def delete(bm, geom, context="VERTS"):
+    if bm._light and context in ("VERTS", "VERT") and all(type(x) is BMVert and x._bm is bm for x in geom):
+        bm._settle()
+        g = bm._now()._do(_DELETE, _u32s(len(geom)) + array("I", [v._i for v in geom]).tobytes()) if geom else None
+        if g:
+            for v in geom:
+                v._bm = None
+            bm._later, bm._light = g, [v for v in bm._light if v._bm]
+            for i, v in enumerate(bm._light):
+                v._i = i
+        if g or not geom:
+            return
     vs, es, fs = _split_geom(geom)
     context = {"VERT": "VERTS", "EDGE": "EDGES", "FACE": "FACES", "ONLY_FACE": "FACES_ONLY",
                "EDGE_FACE": "EDGES_FACES"}.get(context, context)
@@ -1124,6 +1486,13 @@ def merge_verts(bm, targetmap):
 
 
 def remove_doubles(bm, verts, dist):
+    if bm._whole(bm.verts, verts):
+        bm._settle()
+        if bm._light is None:
+            n, g = len(verts), bm._later._do(_WELD, struct.pack("<d", dist))
+            if g:
+                bm._later = g
+                return n - len(verts)
     verts = list(verts)
     rep = weld_map([v._co._v for v in verts], dist)
     tm = {verts[i]: verts[r] for i, r in enumerate(rep) if r != i}
@@ -1133,6 +1502,11 @@ def remove_doubles(bm, verts, dist):
 
 
 def recalc_normals(bm, faces=None):
+    if bm._later is not None and (faces is None or faces is bm.faces):
+        g = bm._now()._do(_NORMALS, info=True)
+        if g:
+            bm._later = g
+            return
     faces = list(bm.faces if faces is None else faces)
     ids = {}
     g = Geo()
@@ -1588,6 +1962,9 @@ def convex_hull(points):
 
 def solidify_geo(g, thickness, offset=-1.0, rim=True, even=False, flip=False, rim_mat=0):
     """Blender's simple solidify: shells at (offset -+ 1) / 2 of the thickness along vertex normals."""
+    stored = g._do(_SOLIDIFY, struct.pack("<2d3Bd", thickness, offset, bool(rim), bool(even), bool(flip), rim_mat))
+    if stored:
+        return stored
     vn = g.vert_normals()
     scale = [1.0] * len(g.v)
     if even:
@@ -1822,16 +2199,47 @@ def _ops_getattr(name):
 ops.__getattr__ = _ops_getattr
 
 
+class _Lent(dict):
+    """An operator result whose vertices are only made if somebody reads it."""
+
+    def __init__(self, bm):
+        super().__init__(verts=())
+        self._bm = bm
+
+    def fill(self):
+        bm, self._bm = self._bm, None
+        if bm is not None and bm._later is not None:
+            bm._lent = None
+            dict.__setitem__(self, "verts", list(bm._points()))
+
+    def _reader(name):  # noqa: N805
+        read = getattr(dict, name)
+
+        def run(self, *a):
+            self.fill()
+            return read(self, *a)
+        return run
+
+    for _k in ("__getitem__", "get", "values", "items", "pop", "copy", "keys", "__iter__", "__repr__", "__eq__"):
+        locals()[_k] = _reader(_k)
+    del _k, _reader
+    __hash__ = None
+
+
 def _prim(bm, g, matrix):
     if matrix is not None:
         g.transform(matrix.to_4x4())
+    if bm._defer(g):
+        out = _Lent(bm)
+        bm._lent = weakref.ref(out)
+        return out
     vs, fs = bm._load(g)
     es = list(dict.fromkeys(e for v in vs for e in v._edges))
     return {"verts": vs, "edges": es, "faces": fs}
 
 
 def _verts_out(d):
-    return {"verts": d["verts"]}
+    return d if isinstance(d, _Lent) else {"verts": d["verts"]}
 
 
 @_op
@@ -1864,7 +2272,26 @@ def op_create_uvsphere(bm, u_segments=32, v_segments=16, radius=1.0, matrix=None
 
 @_op
 def op_create_icosphere(bm, subdivisions=1, radius=1.0, matrix=None, calc_uvs=False):
-    return _verts_out(_prim(bm, geo_ico_sphere(subdivisions, radius), matrix))
+    return _verts_out(_prim(bm, _stored_ico(max(1, int(subdivisions)), radius), matrix))
+
+
+_icos = {}
+
+
+def _stored_ico(subdiv, r):
+    """An icosphere made in the store, once for each size."""
+    if not STORE or subdiv > 9:
+        return geo_ico_sphere(subdiv, r)
+    if (subdiv, r) not in _icos:
+        if len(_icos) > 32:
+            _icos.clear()
+        base, faces = geo_ico_sphere(1, 1.0), 20 * 4 ** (subdiv - 1)
+        ref = _icos[subdiv, r] = _Ref((faces // 2 + 2, faces, faces * 3, 0, 0))
+        S.send(struct.pack("<BI36d60IId", _BALL, ref.id, *[c for p in base.v for c in p],
+                           *[i for f in base.f for i in f], subdiv, r))
+        if subdiv < 6:
+            ref.points = Geo.of(ref).points()
+    return Geo.of(_icos[subdiv, r])
 
 
 @_op
@@ -1872,36 +2299,35 @@ def op_create_vert(bm, co=(0, 0, 0)):
     return {"vert": [bm.verts.new(co)]}
 
 
-def _space(space):
-    m = (space or Matrix.Identity(4)).to_4x4()
-    return m, m.inverted_safe()
+def _in_space(space, *steps):
+    if space is None:
+        return steps
+    m = space.to_4x4()
+    return (m._m, *steps, m.inverted_safe()._m)
 
 
 @_op
 def op_translate(bm, vec=(0, 0, 0), space=None, verts=()):
-    m, inv = _space(space)
-    _move(verts, lambda p: inv @ ((m @ p) + Vector(vec)))
+    _affine(bm, verts, *_in_space(space, _shift(vec)))
 
 
 @_op
 def op_scale(bm, vec=(1, 1, 1), space=None, verts=()):
-    m, inv = _space(space)
-    _move(verts, lambda p: inv @ ((m @ p) * Vector(vec)))
+    x, y, z = vec
+    _affine(bm, verts, *_in_space(space, ((x, 0.0, 0.0, 0.0), (0.0, y, 0.0, 0.0), (0.0, 0.0, z, 0.0))))
 
 
 @_op
 def op_rotate(bm, cent=(0, 0, 0), matrix=None, verts=(), space=None):
     from mathutils import _to_mat3
-    m, inv = _space(space)
-    r, c = _to_mat3(matrix), Vector(cent)
-    _move(verts, lambda p: inv @ (r @ ((m @ p) - c) + c))
+    turn = [(*r, 0.0) for r in _to_mat3(matrix)._m]
+    steps = (_shift(cent, -1.0), turn, _shift(cent)) if any(cent) else (turn,)
+    _affine(bm, verts, *_in_space(space, *steps))
 
 
 @_op
 def op_transform(bm, matrix=None, space=None, verts=()):
-    m, inv = _space(space)
-    mat = matrix.to_4x4()
-    _move(verts, lambda p: inv @ (mat @ (m @ p)))
+    _affine(bm, verts, *_in_space(space, matrix.to_4x4()._m))
 
 
 @_op
@@ -1963,6 +2389,11 @@ def op_subdivide_edges(bm, edges=(), cuts=1, use_grid_fill=False, use_single_edg
 
 @_op
 def op_remove_doubles(bm, verts=(), dist=0.0, use_connected=False):
+    if bm._whole(bm.verts, verts) and bm._light is None and bm._lent is None:
+        g = bm._later._do(_WELD, struct.pack("<d", dist))  # nobody asks how many merged
+        if g:
+            bm._later = g
+            return
     remove_doubles(bm, verts, dist)
 
 

@@ -19,9 +19,14 @@ bevel.width, bevel.segments = 0.1, 3
 
 ## How it works
 
-The script runs in your own Python. Sculta supplies its own `bpy`, `bmesh` and `mathutils`, which hold the scene and do the simple edits. Booleans, bevels, subdivision, remeshing, files and renders go to the Rust kernel.
+The script runs in your own Python, with Sculta's own `bpy`, `bmesh` and `mathutils`. Meshes live in the Rust kernel, and work on a whole mesh runs there:
 
-Time grows with the amount of geometry, not with the square of the object count. A set of 13 props made of about 2,200 small objects takes about 8 s, close to Blender itself.
+- building from lists, primitives, merging, normals, moving and joining
+- modifiers, booleans, files and renders
+
+Reading or changing single vertices, edges or faces copies that mesh to Python, which is slower. Prefer `bmesh.ops` on `bm.verts` or `bm.faces` to your own loops.
+
+A set of 13 props made of about 2,200 small objects takes about 1.6 s and 65 MB. Blender 5.2 takes about 5.8 s on the same PC, 1.9 s of it starting up.
 
 ## Supported
 

@@ -1,8 +1,8 @@
-//! The Python child process and its JSON-lines channel.
+//! The Python child process and its channel: JSON lines, and binary frames of mesh commands.
 
 use sculta_lang::LangError;
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -31,10 +31,50 @@ const MODULES: &[(&str, &str)] = &[
     ("_sculta_ops", include_str!("../python/_sculta_ops.py")),
 ];
 
+/// Messages waiting for the kernel before Python has to wait.
+const BACKLOG: usize = 64;
+
+enum Message {
+    Line(String),
+    Mesh { stream: Vec<u8>, asks: bool },
+}
+
+/// What the script wants next.
+pub enum Request {
+    Json(Value),
+    /// Commands for the mesh store; with `asks` Python waits for [`Python::answer`].
+    Mesh {
+        stream: Vec<u8>,
+        asks: bool,
+    },
+}
+
+/// A frame is `C` (commands) or `Q` (ending in a question), a length and the bytes. Anything else is a line.
+fn read_message(input: &mut impl BufRead) -> std::io::Result<Option<Message>> {
+    let kind = match input.fill_buf()?.first() {
+        None => return Ok(None),
+        Some(&b) => b,
+    };
+    if kind != b'C' && kind != b'Q' {
+        let mut line = String::new();
+        input.read_line(&mut line)?;
+        return Ok(Some(Message::Line(line)));
+    }
+    let mut head = [0; 5];
+    input.read_exact(&mut head)?;
+    let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]);
+    let mut stream = Vec::new();
+    input.take(u64::from(len)).read_to_end(&mut stream)?;
+    Ok(Some(Message::Mesh {
+        stream,
+        asks: kind == b'Q',
+    }))
+}
+
 pub struct Python {
     child: Child,
     stdin: ChildStdin,
-    lines: Receiver<String>,
+    messages: Receiver<Message>,
     deadline: Instant,
     timeout: Duration,
 }
@@ -92,11 +132,11 @@ impl Python {
             .map_err(|e| e.to_string())?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
-        let (tx, lines) = mpsc::channel();
+        let (tx, messages) = mpsc::sync_channel(BACKLOG);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
+            let mut input = BufReader::with_capacity(1 << 16, stdout);
+            while let Ok(Some(message)) = read_message(&mut input) {
+                if tx.send(message).is_err() {
                     break;
                 }
             }
@@ -104,15 +144,18 @@ impl Python {
         let mut py = Self {
             child,
             stdin,
-            lines,
+            messages,
             deadline: Instant::now() + timeout,
             timeout,
         };
         py.write(init).map_err(|e| format!("did not start ({e})"))?;
         let ready = py
-            .lines
+            .messages
             .recv_timeout(READY_TIMEOUT)
             .map_err(|_| "did not start".to_string())?;
+        let Message::Line(ready) = ready else {
+            return Err("unexpected output".into());
+        };
         match serde_json::from_str::<Value>(&ready) {
             Ok(v) if v["op"] == "ready" => Ok(py),
             Ok(v) if v["op"] == "old" => Err(format!("version {} is too old", v["version"])),
@@ -140,9 +183,30 @@ impl Python {
             .map_err(|e| LangError::Message(format!("bpy: Python stopped: {e}")))
     }
 
-    pub fn next_request(&mut self) -> Result<Value, LangError> {
+    /// Reply to a question about meshes: 1 or 0 for failure, a length and the bytes.
+    pub fn answer(&mut self, answer: &Result<Vec<u8>, String>) -> Result<(), LangError> {
+        let (ok, bytes) = match answer {
+            Ok(b) => (1, b.as_slice()),
+            Err(e) => (0, e.as_bytes()),
+        };
+        let mut head = vec![ok];
+        head.extend((bytes.len() as u32).to_le_bytes());
+        // One write for the usual small answer: Python wakes up once.
+        let sent = if bytes.len() < 1 << 16 {
+            head.extend(bytes);
+            self.stdin.write_all(&head)
+        } else {
+            self.stdin
+                .write_all(&head)
+                .and_then(|()| self.stdin.write_all(bytes))
+        };
+        sent.and_then(|()| self.stdin.flush())
+            .map_err(|e| LangError::Message(format!("bpy: Python stopped: {e}")))
+    }
+
+    pub fn next_request(&mut self) -> Result<Request, LangError> {
         let left = self.deadline.saturating_duration_since(Instant::now());
-        let line = self.lines.recv_timeout(left).map_err(|e| {
+        let message = self.messages.recv_timeout(left).map_err(|e| {
             LangError::Message(match e {
                 RecvTimeoutError::Timeout => format!(
                     "bpy: script stopped after {} s (raise SCULTA_BPY_TIMEOUT_SECS)",
@@ -153,6 +217,11 @@ impl Python {
                 }
             })
         })?;
-        serde_json::from_str(&line).map_err(|e| LangError::Message(format!("bpy: bad reply: {e}")))
+        match message {
+            Message::Mesh { stream, asks } => Ok(Request::Mesh { stream, asks }),
+            Message::Line(line) => serde_json::from_str(&line)
+                .map(Request::Json)
+                .map_err(|e| LangError::Message(format!("bpy: bad reply: {e}"))),
+        }
     }
 }

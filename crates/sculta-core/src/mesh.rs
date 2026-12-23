@@ -980,12 +980,37 @@ impl PolyMesh {
             vec![false; nf]
         };
 
+        // Flat CSR vertex -> incident `(face_idx, global_corner_idx)` table (2 allocations vs V Vecs).
+        let nv = self.verts.len();
+        let mut v_ptr = vec![0u32; nv + 1];
+        for f in &self.faces {
+            for &vi in &f.verts {
+                if vi < nv {
+                    v_ptr[vi + 1] += 1;
+                }
+            }
+        }
+        for i in 0..nv {
+            v_ptr[i + 1] += v_ptr[i];
+        }
+        let mut v_fill = v_ptr.clone();
+        let mut v_inc: Vec<(u32, u32)> = vec![(0, 0); v_ptr[nv] as usize];
+        for (fi, f) in self.faces.iter().enumerate() {
+            let base = face_offsets[fi];
+            for (ci, &vi) in f.verts.iter().enumerate() {
+                if vi < nv {
+                    let slot = v_fill[vi] as usize;
+                    v_inc[slot] = (fi as u32, (base + ci) as u32);
+                    v_fill[vi] += 1;
+                }
+            }
+        }
+
         // Group edge-connected coplanar faces (`dihedral < ~0.08°`) with matching bevel-ness and
         // smoothing span so boolean triangulation into uneven sliver triangles never skews planar
         // CAD shading normals.
         let (face_eff_n, face_eff_area): (Vec<Vec3>, Vec<f64>) =
             if any_weighted && any_smooth && nf > 0 {
-                let adj = self.build_adjacency();
                 let mut cid = vec![usize::MAX; nf];
                 let mut c_area: Vec<f64> = Vec::new();
                 let mut c_nrm: Vec<Vec3> = Vec::new();
@@ -1022,18 +1047,30 @@ impl PolyMesh {
                         let verts = &self.faces[cur].verts;
                         let m = verts.len();
                         for i in 0..m {
-                            let ek = edge_key(verts[i], verts[(i + 1) % m]);
-                            if let Some(inc) = adj.edge_faces.get(&ek) {
-                                for &nb in inc {
-                                    if cid[nb] == usize::MAX
-                                        && face_span_id[nb] == sid_seed
-                                        && is_bevel_face[nb] == bev_seed
-                                        && face_n[nb].len_sq() > 1e-18
-                                        && n_seed.dot(face_n[nb]) >= 1.0 - 1e-6
-                                    {
-                                        cid[nb] = id;
-                                        queue.push(nb);
-                                    }
+                            let (mut a, mut b) = (verts[i], verts[(i + 1) % m]);
+                            if a == b || a.max(b) >= nv {
+                                continue;
+                            }
+                            // Look for the edge's other faces around its less busy end.
+                            if v_ptr[a + 1] - v_ptr[a] > v_ptr[b + 1] - v_ptr[b] {
+                                std::mem::swap(&mut a, &mut b);
+                            }
+                            for &(nb, corner) in &v_inc[v_ptr[a] as usize..v_ptr[a + 1] as usize] {
+                                let nb = nb as usize;
+                                if cid[nb] != usize::MAX
+                                    || face_span_id[nb] != sid_seed
+                                    || is_bevel_face[nb] != bev_seed
+                                {
+                                    continue;
+                                }
+                                let around = &self.faces[nb].verts;
+                                let (at, n) = (corner as usize - face_offsets[nb], around.len());
+                                if (around[(at + 1) % n] == b || around[(at + n - 1) % n] == b)
+                                    && face_n[nb].len_sq() > 1e-18
+                                    && n_seed.dot(face_n[nb]) >= 1.0 - 1e-6
+                                {
+                                    cid[nb] = id;
+                                    queue.push(nb);
                                 }
                             }
                         }
@@ -1051,32 +1088,6 @@ impl PolyMesh {
             } else {
                 (face_n, raw_area.clone())
             };
-
-        // Flat CSR vertex -> incident `(face_idx, global_corner_idx)` table (2 allocations vs V Vecs).
-        let nv = self.verts.len();
-        let mut v_ptr = vec![0u32; nv + 1];
-        for f in &self.faces {
-            for &vi in &f.verts {
-                if vi < nv {
-                    v_ptr[vi + 1] += 1;
-                }
-            }
-        }
-        for i in 0..nv {
-            v_ptr[i + 1] += v_ptr[i];
-        }
-        let mut v_fill = v_ptr.clone();
-        let mut v_inc: Vec<(u32, u32)> = vec![(0, 0); v_ptr[nv] as usize];
-        for (fi, f) in self.faces.iter().enumerate() {
-            let base = face_offsets[fi];
-            for (ci, &vi) in f.verts.iter().enumerate() {
-                if vi < nv {
-                    let slot = v_fill[vi] as usize;
-                    v_inc[slot] = (fi as u32, (base + ci) as u32);
-                    v_fill[vi] += 1;
-                }
-            }
-        }
 
         // Precompute `(area * opening_angle) * face_eff_n` once per corner instead of `valence` times!
         let mut corner_weighted_n = vec![Vec3::ZERO; total_corners];

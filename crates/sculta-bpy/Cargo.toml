@@ -11,7 +11,8 @@ description = "Runs Blender Python (bpy / bmesh / mathutils) scripts on the Scul
 sculta-core = { path = "../sculta-core" }
 sculta-lang = { path = "../sculta-lang" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Without `float_roundtrip` one coordinate in seven loses its last digit on the way in.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

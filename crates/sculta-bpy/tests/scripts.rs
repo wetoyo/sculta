@@ -356,11 +356,18 @@ fn overlapping_and_open_meshes_are_warnings_not_errors() {
     let mut sc = Scene::new();
     let text = run(&mut sc, OVERLAPPING);
     assert!(text.starts_with("OK ["), "{text}");
-    assert!(text.contains("overlapping/self-intersecting shells"), "{text}");
+    assert!(
+        text.contains("overlapping/self-intersecting shells"),
+        "{text}"
+    );
     assert!(!text.contains("ERR"), "{text}");
     // Looking at the scene afterwards agrees with the run.
     let seen = sculta_bpy::observe(&sc);
-    assert!(seen.ok && seen.text.starts_with("OK [") && seen.text.contains("WARN:"), "{}", seen.text);
+    assert!(
+        seen.ok && seen.text.starts_with("OK [") && seen.text.contains("WARN:"),
+        "{}",
+        seen.text
+    );
 
     let text = run(&mut Scene::new(), "bpy.ops.mesh.primitive_plane_add()");
     assert!(text.starts_with("OK [") && text.contains("WARN:"), "{text}");
@@ -465,6 +472,214 @@ print("mesh", me.count_selected_items())
 "#,
     );
     for want in ["all 8 12 6", "one [2] 4 4", "mesh (4, 4, 1)"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+}
+
+/// Every operation of the mesh store against the Python version it replaces.
+#[test]
+fn stored_meshes_match_the_python_ones() {
+    let text = run(
+        &mut Scene::new(),
+        r#"
+import bmesh, math, random
+from mathutils import Matrix
+
+def lathe(n, rows, r):
+    V, F = [], []
+    for i in range(rows):
+        rad = 0 if i in (0, rows - 1) else r.uniform(.2, 1)
+        V += [(rad * math.cos(2 * math.pi * j / n), rad * math.sin(2 * math.pi * j / n), i * .3) for j in range(n)]
+    for i in range(rows - 1):
+        for j in range(n):
+            k = (j + 1) % n
+            q = (i * n + j, i * n + k, (i + 1) * n + k, (i + 1) * n + j)
+            F.append(q[::-1] if r.random() < .3 else q)
+    return V, F + [tuple(range(n))[::-1], tuple((rows - 1) * n + j for j in range(n))]
+
+def steps(store, seed):
+    bmesh.STORE, r = store, random.Random(seed)
+    out = []
+    keep = lambda what, g: out.append((what, g.copy()))
+    me = bpy.data.meshes.new("a")
+    V, F = lathe(5 + seed % 7, 3 + seed % 4, r)
+    me.from_pydata(V, [], F)
+    keep("from_pydata", me._geo())
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=(1e-5, .15, .4)[seed % 3])
+    keep("weld", bm._geo())
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    keep("normals", bm._geo())
+    bm.to_mesh(me)
+    for i, p in enumerate(me.polygons):
+        p.use_smooth, p.material_index = seed % 2 == 0, i % 3 if seed % 3 else 0
+    o = bpy.data.objects.new("a", me)
+    k = o.modifiers.new("s", 'SOLIDIFY')
+    k.thickness, k.offset, k.use_even_offset, k.use_flip_normals = .1 * (-1) ** seed, seed % 3 - 1, seed % 5 == 0, seed % 4 == 0
+    keep("solidify", o._evaluated_geo())
+    o.modifiers.new("u", 'SUBSURF').levels = 1
+    keep("subsurf", o._evaluated_geo())
+    a = me._geo().transform(Matrix.Rotation(.3, 4, 'X') @ Matrix.Diagonal((-1, 1, 1, 1)))
+    a.extend([o._evaluated_geo(), (me._geo(), [2, 0, 1])])
+    keep("join", a)
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=3, radius=1.3)
+    for v in bm.verts:
+        v.co = v.co * (1 + .1 * math.sin(9 * v.co.x))
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if v.co.z < r.uniform(-.5, 0)], context='VERTS')
+    keep("delete", bm._geo())
+    bmesh.ops.rotate(bm, verts=bm.verts, matrix=Matrix.Rotation(.7, 3, 'Y'), cent=(1, 0, 2))
+    bmesh.ops.scale(bm, verts=bm.verts, vec=(1, 2, .5))
+    bmesh.ops.translate(bm, verts=bm.verts, vec=(1, 2, 3), space=Matrix.Rotation(.2, 4, 'Z'))
+    bm.to_mesh(me)
+    keep("move", me._geo())
+    bmesh.STORE = True
+    return out
+
+bad = set()
+for seed in range(24):
+    for (what, a), (_, b) in zip(steps(False, seed), steps(True, seed)):
+        assert a._r is None and b._r is not None, what
+        same = (a.f, a.m, [*map(bool, a.s)], a.order(), sorted(a.loose)) == (b.f, b.m, b.s, b.order(), sorted(b.loose))
+        near = len(a.v) == len(b.v) and all(abs(x - y) < 1e-13 for p, q in zip(a.v, b.v) for x, y in zip(p, q))
+        lo, hi = a.bounds()
+        if not (same and near):
+            bad.add((what, seed, same, near))
+print("differences", sorted(bad)[:8])
+"#,
+    );
+    assert!(text.contains("differences []"), "{text}");
+}
+
+/// The point of the store: a denser mesh costs the script nothing extra, and questions do not pile up.
+#[test]
+fn whole_mesh_work_stays_out_of_python() {
+    let text = run(
+        &mut Scene::new(),
+        r#"
+import sys, bmesh
+import _sculta as S
+
+def build(objects, n):
+    for i in range(objects):
+        me = bpy.data.meshes.new("p")
+        me.from_pydata([(x + 99 * i, y, 0) for y in range(n + 1) for x in range(n + 1)], [],
+                       [((n+1)*y + x, (n+1)*y + x + 1, (n+1)*y + x + n + 2, (n+1)*y + x + n + 1)
+                        for y in range(n) for x in range(n)])
+        o = bpy.data.objects.new("p", me)
+        bpy.context.scene.collection.objects.link(o)
+        for bm in (bmesh.new(), bmesh.new()):
+            bm.from_mesh(me)
+            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-5)
+            bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+            bmesh.ops.translate(bm, verts=bm.verts, vec=(0, 0, 1))
+            bm.to_mesh(me)
+            bm.free()
+        o.modifiers.new("s", 'SOLIDIFY').thickness = .1
+    dg = bpy.context.evaluated_depsgraph_get()
+    for o in list(bpy.context.scene.objects):
+        o.data = bpy.data.meshes.new_from_object(o.evaluated_get(dg))
+        o.modifiers.clear()
+    bpy.ops.object.select_all(action='SELECT')
+    bpy.context.view_layer.objects.active = bpy.context.selected_objects[0]
+    bpy.ops.object.join()
+    bpy.context.object.dimensions
+
+def cost(objects, n):
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    count, asked, ask = 0, [], S.ask
+    def trace(frame, event, arg):
+        nonlocal count
+        if "sculta" not in frame.f_code.co_filename:
+            return None  # the script's own lists do grow
+        count += event == "line"
+        return trace
+    S.ask = lambda q: asked.append(ask(q)) or asked[-1]
+    sys.settrace(trace)
+    try:
+        build(objects, n)
+    finally:
+        sys.settrace(None)
+        S.ask = ask
+    return count, len(asked), sum(map(len, asked))
+
+one, dense, many = cost(20, 6), cost(20, 24), cost(40, 6)
+print("denser %.2f objects %.2f questions %d %d bytes %d" % (dense[0] / one[0], many[0] / one[0], one[1], many[1], dense[2]))
+"#,
+    );
+    let nums: Vec<f64> = text
+        .lines()
+        .find(|l| l.starts_with("denser "))
+        .unwrap_or_else(|| panic!("{text}"))
+        .split_whitespace()
+        .filter_map(|w| w.parse().ok())
+        .collect();
+    assert!(
+        nums[0] < 1.1,
+        "16x the faces took {}x the Python work",
+        nums[0]
+    );
+    assert!(
+        nums[1] < 2.3,
+        "twice the objects took {}x the work",
+        nums[1]
+    );
+    assert!(
+        nums[2] <= 60.0 && nums[3] <= 120.0,
+        "too many questions: {text}"
+    );
+    assert!(nums[4] < 5_000.0, "meshes were copied back: {text}");
+}
+
+#[test]
+fn vertices_a_script_holds_stay_valid() {
+    let text = run(
+        &mut Scene::new(),
+        r#"
+import bmesh
+bm = bmesh.new()
+made = bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1)
+bmesh.ops.translate(bm, verts=bm.verts, vec=(0, 0, 5))
+first = made["verts"][0]
+print("moved", len(made["verts"]), round(first.co.z, 3))
+held, co = bm.verts[0], bm.verts[0].co
+bmesh.ops.scale(bm, verts=bm.verts, vec=(2, 2, 2))
+print("held", held is first, round(held.co.z, 3), round(co.z, 3))
+top = max(bm.verts, key=lambda v: v.co.z)
+bmesh.ops.delete(bm, geom=[held], context='VERTS')
+print("gone", held.is_valid, top.is_valid, len(bm.verts), len(top.link_edges), top in bm.verts)
+bm.verts.new((0, 0, 0))
+print("grown", len(bm.verts), len(bm.faces), len(bm.edges))
+
+me = bpy.data.meshes.new("m")
+me.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)], [], [(0, 1, 2, 3)])
+p, v = me.polygons[0], me.vertices[2]
+v.co.z = 4
+print("mesh", tuple(p.vertices), p.loop_start, round(p.normal.z, 2), max(w.co.z for w in me.copy().vertices))
+p.flip()
+print("flip", tuple(me.copy().polygons[0].vertices), len(me.edges))
+o = bpy.data.objects.new("m", me)
+o.modifiers.new("Deep", 'SUBSURF').levels = 11
+bpy.context.scene.collection.objects.link(o)
+try:
+    me.from_pydata([(x, y, 0) for y in range(31) for x in range(31)], [],
+                   [(31*y + x, 31*y + x + 1, 31*y + x + 32, 31*y + x + 31) for y in range(30) for x in range(30)])
+    o.dimensions
+except RuntimeError as e:
+    print("error", e)
+bpy.data.objects.remove(o)
+"#,
+    );
+    for want in [
+        "moved 42 4.0",
+        "held True 8.0 8.0",
+        "gone False True 41 5 True",
+        "grown 42 75 115",
+        "mesh (0, 1, 2, 3) 0",
+        "flip (3, 2, 1, 0) 4",
+        "error Subsurf modifier 'Deep' on 'm': subdivision would make",
+    ] {
         assert!(text.contains(want), "{want}: {text}");
     }
 }

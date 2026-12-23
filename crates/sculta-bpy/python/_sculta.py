@@ -23,11 +23,47 @@ def unsupported(what, hint=""):
     raise Unsupported("%s is not supported by Sculta%s" % (what, ": " + hint if hint else ""))
 
 
+# Mesh commands wait here and go out together, so most mesh work needs no reply.
+_queue, _FULL = bytearray(), 1 << 16
+kept = []  # stored meshes named in the next request, which must outlive it
+
+
+def send(command):
+    _queue.extend(command)
+    if len(_queue) > _FULL:
+        flush()
+
+
+def flush(kind=b"C", last=b""):
+    data = _queue + last
+    if data:
+        # A mesh freed meanwhile may add to the queue, so take out only what is being sent.
+        del _queue[:len(data) - len(last)]
+        out = _chan["out"]
+        out.write(kind + len(data).to_bytes(4, "little") + data)
+        out.flush()
+
+
+def ask(command):
+    """Run the queued commands and this question; returns the answer's bytes."""
+    flush(b"Q", command)
+    inp = _chan["in"]
+    head = inp.read(5)
+    if len(head) < 5:
+        raise SystemExit("sculta closed the connection")
+    data = inp.read(int.from_bytes(head[1:], "little"))
+    if not head[0]:
+        raise RuntimeError(data.decode())
+    return data
+
+
 def call(op, **req):
     req["op"] = op
+    flush()
     out = _chan["out"]
     out.write(json.dumps(req).encode() + b"\n")
     out.flush()
+    del kept[:]
     line = _chan["in"].readline()
     if not line:
         raise SystemExit("sculta closed the connection")
@@ -68,6 +104,7 @@ class _Print:
 
 
 def _boot(M):
+    import gc
     import os
     import types
     inp, out = sys.stdin.buffer, os.fdopen(os.dup(1), "wb")
@@ -85,6 +122,8 @@ def _boot(M):
 
     def finish(payload):
         payload["printed"] = printed.text()
+        if "_sculta" in sys.modules:
+            sys.modules["_sculta"].flush()
         out.write(json.dumps(payload).encode() + b"\n")
         out.flush()
 
@@ -107,6 +146,7 @@ def _boot(M):
         sys.argv = ["blender", "--background", "--python", fname] + (["--"] + M["args"] if M["args"] else [])
         main.__dict__.update(bpy=bpy, __file__=fname)
         sys.modules["__main__"] = main
+        gc.freeze()  # these modules never become garbage, so do not look through them again
         try:
             exec(compile(M["script"], fname, "exec"), main.__dict__)
         except SystemExit as e:
